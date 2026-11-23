@@ -23,13 +23,13 @@ With Python 3.11+ installed, run this from the project folder:
 python -m unittest discover -s tests -v
 ```
 
-The seven standard-library checks cover password hashing, the unauthenticated API guard, repeatable demo seeding, session-token storage/revocation, duplicate reply protection, saved-draft updates, and thread history. They do not connect to Gmail, n8n, or an external AI provider.
+The ten standard-library checks cover password hashing, the unauthenticated API guard, repeatable demo seeding, session-token storage/revocation, duplicate reply protection, saved-draft updates, thread history, and date-aware sender/filter summaries. They do not connect to Gmail, n8n, or an external AI provider.
 
 ## What is here
 
 - `api/app.py`: standard-library HTTP API and SQLite persistence. Passwords and session tokens are stored as hashes; an HttpOnly session cookie protects API data. Unique Gmail message IDs prevent duplicate imports, drafts are saved per email, and reply idempotency keys prevent duplicate local replies.
 - SQLite stores emails, threads (through their Gmail thread ID), saved drafts, recorded replies, local users, and sessions. Sync-run history will be added with n8n integration.
-- `web/`: responsive inbox interface served by the API. Search/filter, summary, thread view, editable demo draft, and explicit send action.
+- `web/`: responsive inbox interface served by the API. Search plus category, priority, status, sender, and date-range filters; a date-selectable daily summary; thread view; editable demo draft; and explicit send action.
 - `scripts/seed.py`: inserts 30 fictional messages and is safe to run repeatedly.
 - `n8n/`: reserved for exported workflows once the backend contract is in place.
 - `docker-compose.yml`: one-container demo now; PostgreSQL and n8n can be added as integration work.
