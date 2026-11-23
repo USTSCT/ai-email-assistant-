@@ -43,8 +43,82 @@ def db():
       CREATE TABLE IF NOT EXISTS auth_sessions (
         token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS sync_runs (
+        id INTEGER PRIMARY KEY, status TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT,
+        imported INTEGER NOT NULL DEFAULT 0, duplicates INTEGER NOT NULL DEFAULT 0,
+        cursor TEXT, error TEXT
+      );
+      CREATE TABLE IF NOT EXISTS sync_state (
+        id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, updated_at TEXT NOT NULL
+      );
     """)
     return con
+
+def ingest_batch(data):
+    """Persist one validated Gmail batch and advance its cursor atomically."""
+    messages = data.get("messages")
+    next_cursor = data.get("next_cursor")
+    if not isinstance(messages, list) or len(messages) > 100:
+        raise ValueError("messages must be a list of at most 100 items")
+    if not isinstance(next_cursor, (str, int)) or not str(next_cursor).strip():
+        raise ValueError("next_cursor is required")
+    required = ("gmail_message_id", "thread_id", "sender", "subject", "body", "received_at")
+    normalized = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or any(not str(message.get(key, "")).strip() for key in required):
+            raise ValueError(f"message {index} is missing a required field")
+        try:
+            received = datetime.fromisoformat(str(message["received_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(f"message {index} has an invalid received_at timestamp")
+        if received.tzinfo is None:
+            raise ValueError(f"message {index} received_at must include a timezone")
+        category = str(message.get("category", "autre"))
+        if category not in ("client", "facture", "rendez-vous", "newsletter", "spam probable", "autre"):
+            raise ValueError(f"message {index} has an unsupported category")
+        try: priority = int(message.get("priority", 2))
+        except (TypeError, ValueError): raise ValueError(f"message {index} priority must be 1, 2, or 3")
+        if priority not in (1, 2, 3): raise ValueError(f"message {index} priority must be 1, 2, or 3")
+        normalized.append((str(message["gmail_message_id"]), str(message["thread_id"]),
+            str(message["sender"]), str(message["subject"]), str(message["body"]),
+            received.astimezone(timezone.utc).isoformat(), category, priority,
+            str(message.get("summary", "")), str(message.get("action", ""))))
+
+    now = datetime.now(timezone.utc).isoformat()
+    con = db()
+    try:
+        cur = con.execute("INSERT INTO sync_runs(status,started_at,cursor) VALUES('running',?,?)", (now, str(next_cursor)))
+        run_id = cur.lastrowid
+        imported = duplicates = 0
+        for row in normalized:
+            cur = con.execute("""INSERT OR IGNORE INTO emails
+              (gmail_message_id,thread_id,sender,subject,body,received_at,category,priority,summary,action)
+              VALUES(?,?,?,?,?,?,?,?,?,?)""", row)
+            if cur.rowcount: imported += 1
+            else: duplicates += 1
+        con.execute("INSERT INTO sync_state(id,cursor,updated_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at", (str(next_cursor), now))
+        con.execute("UPDATE sync_runs SET status='succeeded',completed_at=?,imported=?,duplicates=? WHERE id=?", (datetime.now(timezone.utc).isoformat(), imported, duplicates, run_id))
+        con.commit()
+        return {"run_id": run_id, "status": "succeeded", "imported": imported, "duplicates": duplicates, "cursor": str(next_cursor)}
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+def record_sync_failure(message):
+    con = db()
+    now = datetime.now(timezone.utc).isoformat()
+    con.execute("INSERT INTO sync_runs(status,started_at,completed_at,error) VALUES('failed',?,?,?)", (now, now, message[:300]))
+    con.commit(); con.close()
+
+def sync_status():
+    con = db()
+    state = con.execute("SELECT cursor,updated_at FROM sync_state WHERE id=1").fetchone()
+    run = con.execute("SELECT id,status,started_at,completed_at,imported,duplicates,cursor,error FROM sync_runs ORDER BY id DESC LIMIT 1").fetchone()
+    con.close()
+    return {"cursor": state["cursor"] if state else None, "cursor_updated_at": state["updated_at"] if state else None,
+            "last_run": dict(run) if run else None}
 
 def save_draft(email_id, body, tone="neutral"):
     con = db()
@@ -194,10 +268,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/health":
             return self.send_json(200, {"ok": True, "mode": "demo"})
+        if url.path == "/api/internal/sync/status":
+            expected = os.environ.get("N8N_WEBHOOK_SECRET", "")
+            if not expected or not hmac.compare_digest(self.headers.get("X-Webhook-Secret", ""), expected):
+                return self.send_json(401, {"error": "Invalid webhook credentials"})
+            return self.send_json(200, sync_status())
         if url.path == "/api/auth/me":
             user = self.require_user()
             if user is None: return
             return self.send_json(200, {"username": user["username"]})
+        if url.path == "/api/sync/status":
+            if self.require_user() is None: return
+            return self.send_json(200, sync_status())
         if url.path.startswith("/api/") and self.require_user() is None:
             return
         con = db()
@@ -228,9 +310,24 @@ class Handler(BaseHTTPRequestHandler):
         con.close(); self.send_json(404, {"error": "Not found"})
 
     def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/api/internal/sync/batch":
+            expected = os.environ.get("N8N_WEBHOOK_SECRET", "")
+            supplied = self.headers.get("X-Webhook-Secret", "")
+            if not expected or not hmac.compare_digest(supplied, expected):
+                return self.send_json(401, {"error": "Invalid webhook credentials"})
+            try:
+                data = self.body_json()
+                result = ingest_batch(data)
+            except ValueError as error:
+                record_sync_failure(str(error))
+                return self.send_json(400, {"error": str(error)})
+            except Exception:
+                record_sync_failure("Batch processing failed")
+                return self.send_json(500, {"error": "Batch processing failed"})
+            return self.send_json(200, result)
         try: data = self.body_json()
         except Exception: return self.send_json(400, {"error": "Invalid JSON"})
-        path = urlparse(self.path).path
         if path == "/api/auth/login":
             username = str(data.get("username", "")).strip()
             password = str(data.get("password", ""))
