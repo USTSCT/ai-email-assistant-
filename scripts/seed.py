@@ -29,4 +29,5 @@ for i in range(30):
        f"Message de démonstration classé {category}.", "Répondre au message" if category in ("client", "facture", "rendez-vous") else "Vérifier si une action est nécessaire",
        "to_process" if i % 4 else "draft_ready"))
 conn.commit()
+conn.close()
 print("Inserted demo messages (existing IDs were left unchanged).")
