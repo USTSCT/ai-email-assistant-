@@ -110,6 +110,36 @@ class MailAssistantTests(unittest.TestCase):
         self.assertEqual(thread["replies"][0]["body"], "Réponse de test")
         self.assertEqual(thread["drafts"][0]["body"], "Brouillon conservé")
 
+    def test_selected_day_bounds_respect_local_timezone(self):
+        self.assertEqual(app.selected_day_bounds("2024-06-15", 0),
+                         ("2024-06-15T00:00:00+00:00", "2024-06-16T00:00:00+00:00"))
+        self.assertEqual(app.selected_day_bounds("2024-06-15", -120),
+                         ("2024-06-14T22:00:00+00:00", "2024-06-15T22:00:00+00:00"))
+
+    def test_sender_and_date_filters_compose(self):
+        query = {"sender": ["alice"], "date_from": ["2024-06-15"],
+                 "date_to": ["2024-06-15"], "tz_offset": ["-120"]}
+        where, args = app.email_filter_clause(query)
+        con = app.db()
+        con.execute("INSERT INTO emails(gmail_message_id,thread_id,sender,subject,body,received_at) VALUES(?,?,?,?,?,?)",
+                    ("filter-match", "thread-match", "Alice <alice@example.test>", "Cible", "texte", "2024-06-15T10:00:00+00:00"))
+        con.execute("INSERT INTO emails(gmail_message_id,thread_id,sender,subject,body,received_at) VALUES(?,?,?,?,?,?)",
+                    ("filter-other", "thread-other", "Bob <bob@example.test>", "Autre", "texte", "2024-06-15T10:00:00+00:00"))
+        ids = [row[0] for row in con.execute("SELECT gmail_message_id FROM emails" + where, args)]
+        con.close()
+        self.assertEqual(ids, ["filter-match"])
+
+    def test_daily_summary_counts_selected_date_and_explains_priority(self):
+        con = app.db()
+        con.execute("INSERT INTO emails(gmail_message_id,thread_id,sender,subject,body,received_at,priority,action,status) VALUES(?,?,?,?,?,?,?,?,?)",
+                    ("summary-match", "summary-thread", "Alice", "À rappeler", "texte", "2024-06-14T22:30:00+00:00", 1, "Rappeler aujourd’hui", "to_process"))
+        con.execute("INSERT INTO emails(gmail_message_id,thread_id,sender,subject,body,received_at,status) VALUES(?,?,?,?,?,?,?)",
+                    ("summary-next", "next-thread", "Bob", "Demain", "texte", "2024-06-15T22:00:00+00:00", "to_process"))
+        con.commit(); con.close()
+        result = app.summary_for_date("2024-06-15", -120)
+        self.assertEqual((result["total"], result["pending"]), (1, 1))
+        self.assertEqual(result["top"][0]["reason"], "Rappeler aujourd’hui")
+
 
 if __name__ == "__main__":
     unittest.main()
