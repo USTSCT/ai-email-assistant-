@@ -81,6 +81,35 @@ class MailAssistantTests(unittest.TestCase):
         self.assertEqual(con.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0], 0)
         con.close()
 
+    def test_saved_draft_updates_in_place_and_sets_draft_status(self):
+        con = app.db()
+        email_id, thread_id = con.execute("SELECT id,thread_id FROM emails LIMIT 1").fetchone()
+        con.close()
+
+        first = app.save_draft(email_id, "Première version", "formal")
+        second = app.save_draft(email_id, "Version corrigée", "short")
+        thread = app.load_thread(thread_id)
+
+        self.assertEqual(first["body"], "Première version")
+        self.assertEqual(second["body"], "Version corrigée")
+        self.assertEqual(second["tone"], "short")
+        self.assertEqual(len(thread["drafts"]), 1)
+        self.assertEqual(thread["drafts"][0]["body"], "Version corrigée")
+        self.assertEqual(thread["messages"][0]["status"], "draft_ready")
+
+    def test_thread_history_includes_recorded_reply_and_saved_draft(self):
+        con = app.db()
+        email_id, thread_id = con.execute("SELECT id,thread_id FROM emails LIMIT 1").fetchone()
+        con.execute("INSERT INTO replies(idempotency_key,email_id,body) VALUES(?,?,?)", ("thread-history-test", email_id, "Réponse de test"))
+        con.commit()
+        con.close()
+        app.save_draft(email_id, "Brouillon conservé", "neutral")
+
+        thread = app.load_thread(thread_id)
+
+        self.assertEqual(thread["replies"][0]["body"], "Réponse de test")
+        self.assertEqual(thread["drafts"][0]["body"], "Brouillon conservé")
+
 
 if __name__ == "__main__":
     unittest.main()
