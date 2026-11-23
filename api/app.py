@@ -1,13 +1,20 @@
 """Small demo API. Standard library only; no external mail is sent."""
 import json
 import os
+import hashlib
+import hmac
+import secrets
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from http.cookies import SimpleCookie
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = os.environ.get("DATABASE_PATH", str(ROOT / "mail-assistant.sqlite3"))
+PASSWORD_ROUNDS = 310_000
+SESSION_HOURS = 8
 
 def db():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
@@ -25,8 +32,32 @@ def db():
         id INTEGER PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, email_id INTEGER NOT NULL REFERENCES emails(id),
         body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'sent', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_salt BLOB NOT NULL, password_hash BLOB NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires_at TEXT NOT NULL
+      );
     """)
     return con
+
+def configure_demo_user():
+    username = os.environ.get("APP_USERNAME", "").strip()
+    password = os.environ.get("APP_PASSWORD", "")
+    if not username or len(password) < 12:
+        raise RuntimeError("Set APP_USERNAME and an APP_PASSWORD of at least 12 characters before starting the app.")
+    con = db()
+    row = con.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
+    if row is None:
+        salt = secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ROUNDS)
+        con.execute("INSERT INTO users(username,password_salt,password_hash) VALUES(?,?,?)", (username, salt, digest))
+        con.commit()
+    con.close()
+
+def password_matches(password, salt, expected_hash):
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ROUNDS)
+    return hmac.compare_digest(actual, expected_hash)
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -46,6 +77,25 @@ class Handler(BaseHTTPRequestHandler):
         size = min(int(self.headers.get("Content-Length", "0")), 100_000)
         return json.loads(self.rfile.read(size) or b"{}")
 
+    def current_user(self):
+        cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        morsel = cookie.get("mail_session")
+        if morsel is None:
+            return None
+        token_hash = hashlib.sha256(morsel.value.encode()).hexdigest()
+        con = db()
+        row = con.execute("""SELECT users.id, users.username FROM auth_sessions
+          JOIN users ON users.id=auth_sessions.user_id WHERE token_hash=? AND expires_at>?""",
+          (token_hash, datetime.now(timezone.utc).isoformat())).fetchone()
+        con.close()
+        return row
+
+    def require_user(self):
+        user = self.current_user()
+        if user is None:
+            self.send_json(401, {"error": "Authentication required"})
+        return user
+
     def do_GET(self):
         url = urlparse(self.path)
         static_files = {"/": ("index.html", "text/html; charset=utf-8"), "/index.html": ("index.html", "text/html; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8")}
@@ -56,6 +106,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/health":
             return self.send_json(200, {"ok": True, "mode": "demo"})
+        if url.path == "/api/auth/me":
+            user = self.require_user()
+            if user is None: return
+            return self.send_json(200, {"username": user["username"]})
+        if url.path.startswith("/api/") and self.require_user() is None:
+            return
         con = db()
         if url.path == "/api/emails":
             q = parse_qs(url.query)
@@ -87,6 +143,35 @@ class Handler(BaseHTTPRequestHandler):
         try: data = self.body_json()
         except Exception: return self.send_json(400, {"error": "Invalid JSON"})
         path = urlparse(self.path).path
+        if path == "/api/auth/login":
+            username = str(data.get("username", "")).strip()
+            password = str(data.get("password", ""))
+            con = db()
+            user = con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            if user is None or not password_matches(password, user["password_salt"], user["password_hash"]):
+                con.close(); return self.send_json(401, {"error": "Identifiants invalides"})
+            token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(token.encode()).hexdigest()
+            expires = (datetime.now(timezone.utc) + timedelta(hours=SESSION_HOURS)).isoformat()
+            con.execute("INSERT INTO auth_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)", (token_hash, user["id"], expires))
+            con.commit(); con.close()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", f"mail_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_HOURS * 3600}")
+            self.end_headers(); self.wfile.write(json.dumps({"username": username}).encode())
+            return
+        if path == "/api/auth/logout":
+            cookie = SimpleCookie(self.headers.get("Cookie", "")); morsel = cookie.get("mail_session")
+            if morsel:
+                digest = hashlib.sha256(morsel.value.encode()).hexdigest(); con = db()
+                con.execute("DELETE FROM auth_sessions WHERE token_hash=?", (digest,)); con.commit(); con.close()
+            self.send_response(200); self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Set-Cookie", "mail_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+            self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(b'{"ok":true}')
+            return
+        if path.startswith("/api/") and self.require_user() is None:
+            return
         if path.startswith("/api/emails/") and path.endswith("/draft"):
             email_id = path.split("/")[3]; con = db(); row = con.execute("SELECT * FROM emails WHERE id=?", (email_id,)).fetchone(); con.close()
             if not row: return self.send_json(404, {"error": "Email not found"})
@@ -115,6 +200,7 @@ if __name__ == "__main__":
     import runpy
     os.environ["DATABASE_PATH"] = DB_PATH
     db().close()
+    configure_demo_user()
     # Seed data on first start, and let the script's unique IDs make restarts safe.
     runpy.run_path(str(ROOT / "scripts" / "seed.py"), run_name="__main__")
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8000"))), Handler).serve_forever()
