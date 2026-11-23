@@ -1,4 +1,18 @@
 services:
+  n8n:
+    image: n8nio/n8n:latest
+    ports:
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: 5678
+      N8N_PROTOCOL: http
+      N8N_SECURE_COOKIE: "false"
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-Europe/Paris}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    restart: unless-stopped
   app:
     build: .
     env_file: .env
@@ -12,3 +26,4 @@ services:
 
 volumes:
   mail_data:
+  n8n_data:
