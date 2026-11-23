@@ -31,7 +31,7 @@ The thirteen standard-library checks cover password hashing, session protection,
 - SQLite stores emails, threads (through their Gmail thread ID), saved drafts, recorded replies, local users, sessions, sync cursors, and sync-run history.
 - `web/`: responsive inbox interface served by the API. Search plus category, priority, status, sender, and date-range filters; a date-selectable daily summary; thread view; editable demo draft; and explicit send action.
 - `scripts/seed.py`: inserts 30 fictional messages and is safe to run repeatedly.
-- `n8n/demo-sync-batch.json`: a manual workflow that posts one fictional message to the API. Import it in n8n, set the HTTP Request header `X-Webhook-Secret` to the same private value as `N8N_WEBHOOK_SECRET` in `.env`, then execute it. The workflow export contains no secret.
+- `n8n/demo-sync-batch.json`: a manual fictional batch test. `n8n/gmail-incremental-sync.json`: a 10-minute Gmail workflow draft that reads the API time cursor, fetches messages after it with n8n Gmail Get Many pagination, normalizes them, then commits the batch and next cursor together. Before activation, choose a Google API credential on the Gmail node and set the two `X-Webhook-Secret` placeholders. The first run searches the last 30 days; runs overlap by one minute and rely on Gmail-ID deduplication. It stops without advancing the cursor if one run finds more than 100 messages. No OAuth credential is included in exports.
 - `docker-compose.yml`: local API and n8n services with separate persistent volumes; the API port is limited to localhost.
 
 ## Architecture
@@ -51,7 +51,7 @@ The browser never calls n8n. The compose port is bound to localhost. In this fir
 ## Next milestones
 
 1. Add a durable queue/outbox and real Gmail reply threading.
-2. **Done:** protected n8n batch ingestion, persistent cursor, run history, Compose service, and a sample workflow export. Next: connect Gmail incremental sync and pagination.
+2. **Done:** protected n8n batch ingestion, persistent cursor, run history, Compose service, and a sample workflow export. Next: create the test mailbox OAuth credential, verify the import in n8n, then refine the Gmail history cursor for production reliability.
 3. Replace demo draft generation with a validated AI provider and expand automated tests to cover live HTTP request flows.
 4. Replace demo login with production-grade identity, CSRF protections and account isolation before real mailbox data.
 

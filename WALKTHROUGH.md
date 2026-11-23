@@ -15,7 +15,7 @@ The private repository is [USTSCT/ai-email-assistant-](https://github.com/USTSCT
 - Docker Compose starts the API and n8n with persistent storage. The example environment file includes the shared webhook secret and n8n encryption key placeholders.
 
 
-The draft writer is a template, not an AI model. “Send” records a simulated reply in the local database; it does not send mail. n8n can now post a fictional batch to the protected API; Gmail and AI are not connected.
+The draft writer is a template, not an AI model. “Send” records a simulated reply in the local database; it does not send mail. n8n can now post a fictional batch to the protected API; Gmail OAuth is not configured and the Gmail workflow has not been executed against a real mailbox; AI is not connected.
 
 ## 2. Get a copy of the repository
 
@@ -134,16 +134,17 @@ Work in small stages. At the end of each stage, you should be able to explain wh
 - **Done:** cursor update and message batch commit together, with a persistent sync-run record. `GET /api/internal/sync/status` exposes the cursor to n8n using the same secret.
 - **Done:** Compose includes n8n and `n8n/demo-sync-batch.json` posts a fictional message. Import it, replace the header placeholder with the `.env` webhook secret, execute, then execute again to see one import and one duplicate.
 
-**Done:** repeated imports leave one message row; `/api/internal/sync/status` reports the cursor and latest run. Stage D is next: connect Gmail, paginate results, and read/advance the saved cursor.
+**Done:** repeated imports leave one message row; `/api/internal/sync/status` reports the cursor and latest run. Stage D now has a Gmail workflow draft; OAuth setup and a live test run remain.
 
-### Stage D — Connect Gmail incremental sync (next)
+### Stage D — Connect Gmail incremental sync (workflow prepared; OAuth setup needed)
 
-- Create a dedicated Gmail test account and configure OAuth credentials outside the source code.
-- Let n8n retrieve messages after the saved cursor, follow Gmail pagination, normalize each message, and send batches to the backend.
-- Advance the cursor only after the backend accepts the batch and the sync run succeeds.
-- Test with the fake dataset first; then use only the test mailbox.
+- **Prepared:** `n8n/gmail-incremental-sync.json` runs every ten minutes, reads the backend cursor, uses Gmail Get Many with Return All, normalizes message ID/thread ID/sender/subject/body/date, and posts the next cursor with the batch.
+- Create a dedicated Gmail test mailbox and a Google OAuth client in a Google Cloud project; enable Gmail API and configure n8n’s Google API credential in the Gmail node. Use the redirect URL shown by n8n when registering the OAuth client. Store the client ID and secret only in n8n’s credential settings; do not put them in the repo or exported JSON.
+- Import the workflow and set the shared-secret header placeholders. The bootstrap scans the last 30 days; later scans overlap the saved time by one minute, while the unique Gmail ID prevents duplicate rows.
+- The API accepts at most 100 messages per batch. The workflow deliberately fails without advancing the cursor if a run exceeds that bound; test smaller date windows before scheduling it.
+- Run it manually with the test mailbox, check the sync status endpoint and database counts, and verify that a second run imports no duplicates before activating the 10-minute schedule. OAuth authorization and a live Gmail run have not been completed here.
 
-**Done when:** a second sync does not re-import old messages and the measured 30-message sync duration is recorded.
+**Done when:** the authorized test mailbox syncs successfully twice, message count remains stable on the second run, pagination/backfill boundaries are verified, and 30-message sync duration is recorded. The remaining technical improvement is replacing the time-based Gmail search cursor with Gmail `historyId` plus a full-sync recovery path when an old cursor expires.
 
 ### Stage E — Add classification and draft generation with AI
 
