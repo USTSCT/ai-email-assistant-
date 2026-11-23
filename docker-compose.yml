@@ -1,0 +1,13 @@
+services:
+  app:
+    build: .
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      DATABASE_PATH: /data/mail-assistant.sqlite3
+    volumes:
+      - mail_data:/data
+    restart: unless-stopped
+
+volumes:
+  mail_data:
