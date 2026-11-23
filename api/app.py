@@ -32,6 +32,11 @@ def db():
         id INTEGER PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, email_id INTEGER NOT NULL REFERENCES emails(id),
         body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'sent', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+      CREATE TABLE IF NOT EXISTS drafts (
+        id INTEGER PRIMARY KEY, email_id INTEGER NOT NULL UNIQUE REFERENCES emails(id) ON DELETE CASCADE,
+        body TEXT NOT NULL, tone TEXT NOT NULL DEFAULT 'neutral',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
       CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_salt BLOB NOT NULL, password_hash BLOB NOT NULL
       );
@@ -40,6 +45,33 @@ def db():
       );
     """)
     return con
+
+def save_draft(email_id, body, tone="neutral"):
+    con = db()
+    email = con.execute("SELECT id,status FROM emails WHERE id=?", (email_id,)).fetchone()
+    if email is None:
+        con.close()
+        return None
+    con.execute("""INSERT INTO drafts(email_id,body,tone) VALUES(?,?,?)
+      ON CONFLICT(email_id) DO UPDATE SET body=excluded.body,tone=excluded.tone,updated_at=CURRENT_TIMESTAMP""",
+      (email_id, body, tone))
+    if email["status"] != "replied":
+        con.execute("UPDATE emails SET status='draft_ready' WHERE id=?", (email_id,))
+    con.commit()
+    saved = con.execute("SELECT * FROM drafts WHERE email_id=?", (email_id,)).fetchone()
+    con.close()
+    return dict(saved)
+
+def load_thread(thread_id):
+    con = db()
+    messages = con.execute("SELECT * FROM emails WHERE thread_id=? ORDER BY received_at", (thread_id,)).fetchall()
+    drafts = con.execute("""SELECT drafts.* FROM drafts JOIN emails ON emails.id=drafts.email_id
+      WHERE emails.thread_id=? ORDER BY drafts.updated_at""", (thread_id,)).fetchall()
+    replies = con.execute("""SELECT replies.* FROM replies JOIN emails ON emails.id=replies.email_id
+      WHERE emails.thread_id=? ORDER BY replies.created_at,replies.id""", (thread_id,)).fetchall()
+    con.close()
+    return {"messages": [dict(row) for row in messages], "drafts": [dict(row) for row in drafts],
+            "replies": [dict(row) for row in replies]}
 
 def configure_demo_user():
     username = os.environ.get("APP_USERNAME", "").strip()
@@ -132,11 +164,10 @@ class Handler(BaseHTTPRequestHandler):
             con.close(); return self.send_json(200, {"total": total, "pending": pending, "top": [dict(r) for r in rows]})
         if url.path.startswith("/api/threads/"):
             thread_id = url.path.rsplit("/", 1)[-1]
-            email = con.execute("SELECT * FROM emails WHERE thread_id=? ORDER BY received_at", (thread_id,)).fetchall()
-            replies = con.execute("SELECT * FROM replies WHERE email_id IN (SELECT id FROM emails WHERE thread_id=?) ORDER BY created_at", (thread_id,)).fetchall()
             con.close()
-            if not email: return self.send_json(404, {"error": "Thread not found"})
-            return self.send_json(200, {"messages": [dict(r) for r in email], "replies": [dict(r) for r in replies]})
+            thread = load_thread(thread_id)
+            if not thread["messages"]: return self.send_json(404, {"error": "Thread not found"})
+            return self.send_json(200, thread)
         con.close(); self.send_json(404, {"error": "Not found"})
 
     def do_POST(self):
@@ -173,11 +204,20 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/") and self.require_user() is None:
             return
         if path.startswith("/api/emails/") and path.endswith("/draft"):
-            email_id = path.split("/")[3]; con = db(); row = con.execute("SELECT * FROM emails WHERE id=?", (email_id,)).fetchone(); con.close()
+            email_id = path.split("/")[3]
+            con = db(); row = con.execute("SELECT * FROM emails WHERE id=?", (email_id,)).fetchone(); con.close()
             if not row: return self.send_json(404, {"error": "Email not found"})
             tone = data.get("tone", "neutral")
-            lead = {"formal": "Bonjour,\n\nNous vous remercions pour votre message. ", "short": "Bonjour, merci pour votre message. ", "neutral": "Bonjour,\n\nMerci pour votre message. "}.get(tone, "Bonjour,\n\nMerci pour votre message. ")
-            return self.send_json(200, {"draft": lead + "Nous avons bien pris connaissance de votre demande concernant « " + row["subject"] + " ». Nous revenons vers vous rapidement.\n\nCordialement"})
+            if tone not in ("formal", "neutral", "short"):
+                return self.send_json(400, {"error": "Tone must be formal, neutral, or short"})
+            body = str(data.get("body", "")).strip()
+            if not body:
+                lead = {"formal": "Bonjour,\n\nNous vous remercions pour votre message. ", "short": "Bonjour, merci pour votre message. ", "neutral": "Bonjour,\n\nMerci pour votre message. "}[tone]
+                body = lead + "Nous avons bien pris connaissance de votre demande concernant « " + row["subject"] + " ». Nous revenons vers vous rapidement.\n\nCordialement"
+            if len(body) > 20_000:
+                return self.send_json(400, {"error": "Draft is too long"})
+            saved = save_draft(email_id, body, tone)
+            return self.send_json(200, {"draft": body, "saved": True, "draft_record": saved})
         if path.startswith("/api/emails/") and path.endswith("/reply"):
             email_id = path.split("/")[3]; key = self.headers.get("Idempotency-Key") or data.get("idempotencyKey")
             body = str(data.get("body", "")).strip()
@@ -186,7 +226,8 @@ class Handler(BaseHTTPRequestHandler):
             con = db()
             try:
                 con.execute("INSERT INTO replies(idempotency_key,email_id,body,state) VALUES(?,?,?,'sent')", (key, email_id, body))
-                con.execute("UPDATE emails SET status='replied' WHERE id=?", (email_id,)); con.commit()
+                con.execute("UPDATE emails SET status='replied' WHERE id=?", (email_id,))
+                con.execute("DELETE FROM drafts WHERE email_id=?", (email_id,)); con.commit()
                 reply = con.execute("SELECT * FROM replies WHERE idempotency_key=?", (key,)).fetchone()
                 con.close(); return self.send_json(201, {"reply": dict(reply), "demo": True})
             except sqlite3.IntegrityError:
