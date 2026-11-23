@@ -12,18 +12,23 @@ function esc(value = '') {
   return String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 }
 function when(value) { return new Date(value).toLocaleString('fr-FR', {day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}); }
+function localDay(date = new Date()) { return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`; }
+$('#summary-date').value = localDay();
 
 async function loadSummary() {
-  const data = await api('/summary');
+  const date = $('#summary-date').value || localDay();
+  const params = new URLSearchParams({date, tz_offset:new Date().getTimezoneOffset()});
+  const data = await api('/summary?' + params);
   $('#total-count').textContent = data.total;
   $('#pending-count').textContent = data.pending;
   $('#nav-count').textContent = data.pending;
-  $('#summary-text').textContent = `${data.total} messages dans la boîte, dont ${data.pending} à traiter. Voici les 5 messages qui méritent votre attention en premier.`;
-  $('#priority-list').innerHTML = data.top.map((message, index) => `<div class="priority-item"><span class="priority-num">0${index+1}</span><span class="priority-subject">${esc(message.subject)}</span><span class="priority-reason">${esc(message.action || 'À vérifier')}</span></div>`).join('');
+  const formattedDate = new Date(date + 'T12:00:00').toLocaleDateString('fr-FR',{day:'numeric',month:'long',year:'numeric'});
+  $('#summary-text').textContent = data.total ? `${data.total} messages reçus le ${formattedDate}, dont ${data.pending} à traiter. Voici les messages qui méritent votre attention en premier.` : `Aucun message reçu le ${formattedDate}.`;
+  $('#priority-list').innerHTML = data.top.length ? data.top.map((message, index) => `<div class="priority-item"><span class="priority-num">0${index+1}</span><span class="priority-subject">${esc(message.subject)}</span><span class="priority-reason">${esc(message.reason || message.action || 'À vérifier')}</span></div>`).join('') : '<div class="priority-item">Rien à traiter pour cette date.</div>';
 }
 async function loadEmails() {
-  const params = new URLSearchParams({page, limit:10});
-  for (const [key, id] of [['q','search'],['category','category'],['status','status'],['priority','priority']]) if ($('#'+id).value) params.set(key, $('#'+id).value);
+  const params = new URLSearchParams({page, limit:10,tz_offset:new Date().getTimezoneOffset()});
+  for (const [key, id] of [['q','search'],['sender','sender-filter'],['date_from','date-from'],['date_to','date-to'],['category','category'],['status','status'],['priority','priority']]) if ($('#'+id).value) params.set(key, $('#'+id).value);
   const data = await api('/emails?' + params);
   totalPages = Math.max(1, Math.ceil(data.total / data.limit));
   $('#result-count').textContent = `${data.total} message${data.total===1?'':'s'}`;
@@ -53,10 +58,11 @@ async function openThread(id, thread) {
 }
 
 let timer;
-['search','category','status','priority'].forEach(id => $('#'+id).addEventListener(id==='search'?'input':'change', () => { clearTimeout(timer); timer=setTimeout(() => { page=1; loadEmails(); }, id==='search'?250:0); }));
+['search','sender-filter','date-from','date-to','category','status','priority'].forEach(id => $('#'+id).addEventListener(['search','sender-filter'].includes(id)?'input':'change', () => { clearTimeout(timer); timer=setTimeout(() => { page=1; loadEmails().catch(error => { $('#result-count').textContent=error.message; }); }, ['search','sender-filter'].includes(id)?250:0); }));
+$('#summary-date').addEventListener('change', () => loadSummary().catch(error => { $('#summary-text').textContent=error.message; }));
 $('#prev').onclick = () => { if(page>1){page--;loadEmails();} };
 $('#next').onclick = () => { if(page<totalPages){page++;loadEmails();} };
-$('#refresh').onclick = () => { loadSummary(); loadEmails(); };
+$('#refresh').onclick = () => { loadSummary().catch(error => { $('#summary-text').textContent=error.message; }); loadEmails().catch(error => { $('#result-count').textContent=error.message; }); };
 $('#close').onclick = $('#close-x').onclick = () => $('#detail').close();
 $('#compose').onclick = () => alert('La composition autonome sera ajoutée dans une prochaine étape. Ouvrez un e-mail pour répondre dans son fil.');
 
