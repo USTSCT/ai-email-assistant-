@@ -1,0 +1,93 @@
+{
+  "name": "Email Assistant - Demo batch to API",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "8f184bd7-40ed-47e6-a817-1c42b3cf71e1",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: {\n  next_cursor: 'demo-cursor-001',\n  messages: [{\n    gmail_message_id: 'demo-n8n-message-001',\n    thread_id: 'demo-n8n-thread-001',\n    sender: 'Camille Martin <camille@example.test>',\n    subject: 'Exemple de demande client',\n    body: 'Bonjour, pouvez-vous me confirmer la réception de ce message ?',\n    received_at: new Date().toISOString(),\n    category: 'client',\n    priority: 2,\n    summary: 'Le client demande une confirmation de réception.',\n    action: 'Confirmer la réception.'\n  }]\n} }];"
+      },
+      "id": "329357a0-609c-4bfd-8e41-2cf50193d347",
+      "name": "Create fictional demo batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://app:8000/api/internal/sync/batch",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "REPLACE_WITH_N8N_WEBHOOK_SECRET"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "5093feb2-a51d-4444-925d-2284b431a2d7",
+      "name": "Send batch to backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        300
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Create fictional demo batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create fictional demo batch": {
+      "main": [
+        [
+          {
+            "node": "Send batch to backend",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "b1f772b4-22bf-4214-8394-2def71c4013e",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
