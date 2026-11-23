@@ -1,6 +1,6 @@
 # Mail Assistant (demo-first)
 
-A local starter for the email assistant assignment. It runs without Gmail or an AI key: the inbox is seeded with fictional messages and draft generation uses a clearly labelled demo response. The site talks only to the backend; n8n and Gmail are later integration steps.
+A local starter for the email assistant assignment. It runs without Gmail or an AI key: the inbox is seeded with fictional messages and draft generation uses a clearly labelled demo response. The site talks only to the backend; the n8n sample posts fictional data, while Gmail and AI remain later integration steps.
 
 ## Run locally
 
