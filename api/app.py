@@ -73,6 +73,62 @@ def load_thread(thread_id):
     return {"messages": [dict(row) for row in messages], "drafts": [dict(row) for row in drafts],
             "replies": [dict(row) for row in replies]}
 
+def selected_day_bounds(day_text, utc_offset_minutes=0):
+    """Return UTC ISO bounds for a calendar date in the browser's local timezone."""
+    try:
+        day = datetime.strptime(day_text, "%Y-%m-%d").date()
+        offset = int(utc_offset_minutes)
+    except (TypeError, ValueError):
+        raise ValueError("Date must use YYYY-MM-DD and timezone offset must be an integer")
+    if abs(offset) > 14 * 60:
+        raise ValueError("Timezone offset is out of range")
+    local_zone = timezone(timedelta(minutes=-offset))
+    start = datetime.combine(day, datetime.min.time(), tzinfo=local_zone).astimezone(timezone.utc)
+    end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=local_zone).astimezone(timezone.utc)
+    return start.isoformat(), end.isoformat()
+
+def email_filter_clause(query):
+    terms, args = [], []
+    for key, column in (("category", "category"), ("priority", "priority"), ("status", "status")):
+        value = query.get(key, [""])[0].strip()
+        if value:
+            if key == "priority":
+                try: value = int(value)
+                except ValueError: raise ValueError("Priority must be 1, 2, or 3")
+                if value not in (1, 2, 3): raise ValueError("Priority must be 1, 2, or 3")
+            terms.append(f"{column}=?"); args.append(value)
+    search = query.get("q", [""])[0].strip()
+    if search:
+        terms.append("(subject LIKE ? OR body LIKE ? OR sender LIKE ?)")
+        args.extend([f"%{search}%"] * 3)
+    sender = query.get("sender", [""])[0].strip()
+    if sender:
+        terms.append("sender LIKE ?"); args.append(f"%{sender}%")
+    offset = query.get("tz_offset", ["0"])[0]
+    for date_key, operator, add_day in (("date_from", ">=", False), ("date_to", "<", True)):
+        date_value = query.get(date_key, [""])[0].strip()
+        if date_value:
+            start, end = selected_day_bounds(date_value, offset)
+            terms.append(f"received_at {operator} ?")
+            args.append(end if add_day else start)
+    if query.get("date_from", [""])[0] and query.get("date_to", [""])[0]:
+        start_day = query["date_from"][0].strip()
+        end_day = query["date_to"][0].strip()
+        if end_day < start_day: raise ValueError("End date must be on or after start date")
+    return (" WHERE " + " AND ".join(terms)) if terms else "", args
+
+def summary_for_date(day_text, utc_offset_minutes=0):
+    start, end = selected_day_bounds(day_text, utc_offset_minutes)
+    con = db()
+    total = con.execute("SELECT COUNT(*) FROM emails WHERE received_at>=? AND received_at<?", (start, end)).fetchone()[0]
+    pending = con.execute("SELECT COUNT(*) FROM emails WHERE received_at>=? AND received_at<? AND status='to_process'", (start, end)).fetchone()[0]
+    rows = con.execute("""SELECT * FROM emails WHERE received_at>=? AND received_at<?
+      AND status NOT IN ('replied','ignored') ORDER BY priority ASC, received_at DESC LIMIT 5""", (start, end)).fetchall()
+    con.close()
+    top = [dict(row) for row in rows]
+    for row in top: row["reason"] = row["action"] or "À vérifier"
+    return {"date": day_text, "total": total, "pending": pending, "top": top}
+
 def configure_demo_user():
     username = os.environ.get("APP_USERNAME", "").strip()
     password = os.environ.get("APP_PASSWORD", "")
@@ -147,21 +203,22 @@ class Handler(BaseHTTPRequestHandler):
         con = db()
         if url.path == "/api/emails":
             q = parse_qs(url.query)
-            page = max(1, int(q.get("page", ["1"])[0])); limit = min(50, max(1, int(q.get("limit", ["10"])[0])))
-            terms = []; args = []
-            for key, col in (("category", "category"), ("priority", "priority"), ("status", "status")):
-                if q.get(key, [""])[0]: terms.append(f"{col}=?"); args.append(int(q[key][0]) if key == "priority" else q[key][0])
-            search = q.get("q", [""])[0].strip()
-            if search: terms.append("(subject LIKE ? OR body LIKE ? OR sender LIKE ?)"); args += [f"%{search}%"] * 3
-            where = (" WHERE " + " AND ".join(terms)) if terms else ""
+            try:
+                page = max(1, int(q.get("page", ["1"])[0])); limit = min(50, max(1, int(q.get("limit", ["10"])[0])))
+                where, args = email_filter_clause(q)
+            except ValueError as error:
+                con.close(); return self.send_json(400, {"error": str(error)})
             total = con.execute("SELECT COUNT(*) FROM emails" + where, args).fetchone()[0]
             rows = con.execute("SELECT * FROM emails" + where + " ORDER BY received_at DESC LIMIT ? OFFSET ?", args + [limit, (page-1)*limit]).fetchall()
             con.close(); return self.send_json(200, {"items": [dict(r) for r in rows], "total": total, "page": page, "limit": limit})
         if url.path == "/api/summary":
-            rows = con.execute("SELECT * FROM emails ORDER BY priority ASC, received_at DESC LIMIT 5").fetchall()
-            total = con.execute("SELECT COUNT(*) FROM emails").fetchone()[0]
-            pending = con.execute("SELECT COUNT(*) FROM emails WHERE status='to_process'").fetchone()[0]
-            con.close(); return self.send_json(200, {"total": total, "pending": pending, "top": [dict(r) for r in rows]})
+            con.close()
+            q = parse_qs(url.query)
+            day = q.get("date", [datetime.now().astimezone().date().isoformat()])[0]
+            offset = q.get("tz_offset", ["0"])[0]
+            try: result = summary_for_date(day, offset)
+            except ValueError as error: return self.send_json(400, {"error": str(error)})
+            return self.send_json(200, result)
         if url.path.startswith("/api/threads/"):
             thread_id = url.path.rsplit("/", 1)[-1]
             con.close()
