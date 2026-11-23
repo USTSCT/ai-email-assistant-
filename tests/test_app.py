@@ -20,6 +20,7 @@ class MailAssistantTests(unittest.TestCase):
             "APP_USERNAME": "test-user",
             "APP_PASSWORD": "local-test-password-123",
             "DATABASE_PATH": self.db_path,
+            "N8N_WEBHOOK_SECRET": "test-shared-secret",
         })
         self.env_patch.start()
         app.db().close()
@@ -139,6 +140,32 @@ class MailAssistantTests(unittest.TestCase):
         result = app.summary_for_date("2024-06-15", -120)
         self.assertEqual((result["total"], result["pending"]), (1, 1))
         self.assertEqual(result["top"][0]["reason"], "Rappeler aujourd’hui")
+
+    def test_ingestion_is_idempotent_and_advances_cursor_after_success(self):
+        message = {"gmail_message_id":"gmail-123", "thread_id":"thread-123", "sender":"Alice",
+                   "subject":"Bonjour", "body":"Contenu", "received_at":"2024-06-15T10:00:00Z"}
+        first = app.ingest_batch({"messages":[message], "next_cursor":"cursor-1"})
+        second = app.ingest_batch({"messages":[message], "next_cursor":"cursor-2"})
+        status = app.sync_status()
+        self.assertEqual((first["imported"], first["duplicates"]), (1, 0))
+        self.assertEqual((second["imported"], second["duplicates"]), (0, 1))
+        self.assertEqual(status["cursor"], "cursor-2")
+        self.assertEqual(status["last_run"]["status"], "succeeded")
+        self.assertEqual(status["last_run"]["duplicates"], 1)
+
+    def test_ingestion_rejects_invalid_batch_before_advancing_cursor(self):
+        with self.assertRaisesRegex(ValueError, "required field"):
+            app.ingest_batch({"messages":[{"gmail_message_id":"missing-fields"}], "next_cursor":"bad-cursor"})
+        self.assertIsNone(app.sync_status()["cursor"])
+
+    def test_webhook_rejects_missing_or_wrong_secret(self):
+        for secret in ("", "incorrect"):
+            handler = object.__new__(app.Handler)
+            handler.path = "/api/internal/sync/batch"
+            handler.headers = {"X-Webhook-Secret":secret}
+            handler.send_json = Mock()
+            handler.do_POST()
+            handler.send_json.assert_called_once_with(401, {"error":"Invalid webhook credentials"})
 
 
 if __name__ == "__main__":
