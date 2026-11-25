@@ -15,7 +15,7 @@ The private repository is [USTSCT/ai-email-assistant-](https://github.com/USTSCT
 - Docker Compose starts the API and n8n with persistent storage. The example environment file includes the shared webhook secret and n8n encryption key placeholders.
 
 
-The draft writer is a template, not an AI model. “Send” records a simulated reply in the local database; it does not send mail. n8n can now post a fictional batch to the protected API; Gmail OAuth is not configured and the Gmail workflow has not been executed against a real mailbox; AI is not connected.
+The app has a configurable AI classification/draft provider path, but it uses demo templates until an AI key is configured. “Send” still records a simulated reply; it does not send mail. The local Gmail workflow imported two test messages; later scheduled runs succeeded with zero imports and zero duplicates. A 30-ID duplicate batch was processed by the backend in 3.607 ms (2.112 seconds end-to-end local call), with the saved cursor value unchanged. This measures duplicate handling, not fetching 30 Gmail messages.
 
 ## 2. Get a copy of the repository
 
@@ -45,7 +45,7 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-Set `APP_USERNAME` and `APP_PASSWORD` (at least 12 characters). Replace `N8N_WEBHOOK_SECRET` and `N8N_ENCRYPTION_KEY` with private random values; do not commit `.env`. You can generate values in PowerShell with `python -c "import secrets; print(secrets.token_urlsafe(48))"`, run it twice, and paste one value into each setting.
+Set `APP_USERNAME` and `APP_PASSWORD` (at least 12 characters). Replace `N8N_WEBHOOK_SECRET` with a private random value; do not commit `.env`. n8n creates its own encryption key in the persistent `n8n_data` volume. Keep that volume so n8n can decrypt saved credentials after restarts.
 
 Set these before the first start. The app creates its demo account from these settings when it first initializes the database.
 
@@ -134,34 +134,38 @@ Work in small stages. At the end of each stage, you should be able to explain wh
 - **Done:** cursor update and message batch commit together, with a persistent sync-run record. `GET /api/internal/sync/status` exposes the cursor to n8n using the same secret.
 - **Done:** Compose includes n8n and `n8n/demo-sync-batch.json` posts a fictional message. Import it, replace the header placeholder with the `.env` webhook secret, execute, then execute again to see one import and one duplicate.
 
-**Done:** repeated imports leave one message row; `/api/internal/sync/status` reports the cursor and latest run. Stage D now has a Gmail workflow draft; OAuth setup and a live test run remain.
+**Done:** repeated imports leave one message row; `/api/internal/sync/status` reports the cursor and latest run. The Gmail test imported two messages and a repeat check later produced zero imports and zero duplicates. A fresh status check reports another successful sync with zero imports and zero duplicates. The n8n list shows one published workflow named AI classification, so reconcile that label/list with the backend sync activity before calling the workflow setup fully verified.
 
-### Stage D — Connect Gmail incremental sync (workflow prepared; OAuth setup needed)
+### Stage D — Connect Gmail incremental sync (first live import done; verification remains)
 
 - **Prepared:** `n8n/gmail-incremental-sync.json` runs every ten minutes, reads the backend cursor, uses Gmail Get Many with Return All, normalizes message ID/thread ID/sender/subject/body/date, and posts the next cursor with the batch.
-- Create a dedicated Gmail test mailbox and a Google OAuth client in a Google Cloud project; enable Gmail API and configure n8n’s Google API credential in the Gmail node. Use the redirect URL shown by n8n when registering the OAuth client. Store the client ID and secret only in n8n’s credential settings; do not put them in the repo or exported JSON.
+- A local Gmail OAuth credential was connected and a live test run imported two messages. Keep the client ID and secret in n8n’s credential settings; never put them in the repo or exported JSON.
 - Import the workflow and set the shared-secret header placeholders. The bootstrap scans the last 30 days; later scans overlap the saved time by one minute, while the unique Gmail ID prevents duplicate rows.
 - The API accepts at most 100 messages per batch. The workflow deliberately fails without advancing the cursor if a run exceeds that bound; test smaller date windows before scheduling it.
-- Run it manually with the test mailbox, check the sync status endpoint and database counts, and verify that a second run imports no duplicates before activating the 10-minute schedule. OAuth authorization and a live Gmail run have not been completed here.
+- A historical first run imported two messages; subsequent scheduled runs then succeeded with zero imports and zero duplicates, and the inbox count remained 55. A fresh idle API sync run also succeeded with zero imports and zero duplicates in 6.557 ms. This does not measure fetching 30 messages. The n8n overview shows a published workflow named AI classification; reconcile its label and configuration with the backend sync activity.
+- A bounded Gmail-node preview (historical filter, limit 30) returned exactly 30 messages in 1.956 seconds on November 25. It stopped at the Gmail node and did not commit a batch or advance the cursor.
+- n8n execution #65 then ran the full sync workflow successfully in 29.032 seconds with 30 Gmail items; normalization, commit and classification steps ran. The inbox still showed 55 messages afterward, so this verifies the 30-item workflow path, not 30 new imports.
+- A fresh backend idempotency measurement submitted the 30 existing demo IDs: 0 imports, 30 duplicates, 6.714 ms server processing (2.146 seconds end-to-end local call), cursor value unchanged. This measures duplicate batch handling, not a 30-message Gmail fetch.
 
-**Done when:** the authorized test mailbox syncs successfully twice, message count remains stable on the second run, pagination/backfill boundaries are verified, and 30-message sync duration is recorded. The remaining technical improvement is replacing the time-based Gmail search cursor with Gmail `historyId` plus a full-sync recovery path when an old cursor expires.
+**Done when:** the authorized test mailbox syncs successfully twice and message count remains stable on the second run. This is verified. The full sync workflow also completed successfully with 30 Gmail items in 29.032 seconds. It did not add 30 new messages; the app inbox remained at 55. Pagination/backfill boundaries remain unmeasured. The remaining technical improvement is replacing the time-based Gmail search cursor with Gmail `historyId` plus a full-sync recovery path when an old cursor expires.
 
-### Stage E — Add classification and draft generation with AI
+### Stage E — Add classification and draft generation with AI (implementation present; provider result remains unmeasured)
 
-- Put the AI provider key in `.env`, never in code or exported workflow JSON.
+- Put the AI provider key in `.env`, never in code or exported workflow JSON. Defaults target the Groq-compatible API; set `AI_API_BASE_URL` and `AI_MODEL` for another compatible provider.
 - Ask for strict JSON with a closed category list, priority 1–3, a one-sentence summary, and an expected action.
 - Validate the response on the backend. Retry one invalid response, then mark it “to review” and use category `other`.
 - Add batch limits, pauses, and handling for HTTP 429 quota responses.
 - Generate editable drafts by requested tone. Keep the explicit user approval before any send.
+- The local `.env` currently has an empty `AI_API_KEY`. The n8n overview shows one published workflow named `Email Assistant - AI classification`, 34 production executions and one failure; these counts do not establish first-pass classification accuracy on the 30-message sample.
 
-**Done when:** you can measure the percentage of valid first-pass classifications on the 30-message demo set, and invalid output cannot silently become a sendable draft.
+**Done when:** configure the key, run classification on all 30 demo messages, record first-pass validity, and confirm invalid output remains marked for review. API validation, one invalid-output retry and `autre` / `À vérifier` fallback are implemented; no provider-backed measurement has been recorded yet.
 
-### Stage F — Add real sending last
+### Stage F — Add real sending last (outbox and workflows implemented; live verification remains)
 
-- Use a backend outbox record and idempotency key before calling n8n.
-- Have n8n send the reply through Gmail using the original Gmail thread ID.
-- Return success or failure to the backend and show status plus a safe retry action in the UI.
-- Verify that a retry after a timeout does not send the same reply twice.
+- **Implemented:** API records the approved reply in a persistent outbox with an idempotency key before calling n8n.
+- **Implemented:** n8n uses Gmail's message Reply operation for the original Gmail message, which keeps it in the original conversation.
+- **Implemented:** success/failure callbacks update the backend and the UI displays status with a retry button only after a confirmed failure.
+- The workflow `Email Assistant - approved Gmail reply` has been imported and published in local n8n with the Gmail account credential selected. A local demo draft was generated for a fictional message from `camille@example.test`; it was saved without sending. This does not verify the n8n Gmail delivery step. Any real reply must be reviewed and approved before sending. Ambiguous timeouts remain blocked from retry to avoid a duplicate.
 
 **Done when:** the message appears in the original test Gmail conversation once, after the user explicitly approved the edited draft.
 
@@ -182,4 +186,4 @@ Work in small stages. At the end of each stage, you should be able to explain wh
 
 ## Current limits
 
-This is a learning demo, not a production mail system. It has one local account, a lightweight SQLite backend, no Gmail connection and no actual AI. The n8n demo workflow only sends fictional data. Thirteen local automated checks pass; live HTTP endpoint coverage remains. Keep it on localhost and use only fictional data until the authentication and integration work is complete.
+This is a learning demo, not a production mail system. It has one local account and SQLite. The Gmail sync repeat check passed: later runs had zero new imports and zero duplicates. A full workflow run completed with 30 Gmail items in 29.032 seconds, but the inbox stayed at 55 messages, so this was not 30 new imports. The Gmail reply workflow is published; a local draft for a fictional message was saved, but the actual n8n Gmail delivery step has not been verified and no real reply was sent. The error-reporting workflow is published but still needs to be assigned as the error handler in n8n workflow settings. The app generated a demo draft because no AI provider key is configured; no email was sent. Keep it on localhost and use only fictional data until these steps and account hardening are complete.

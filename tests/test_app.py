@@ -167,6 +167,40 @@ class MailAssistantTests(unittest.TestCase):
             handler.do_POST()
             handler.send_json.assert_called_once_with(401, {"error":"Invalid webhook credentials"})
 
+    def test_valid_ai_classification_schema_is_accepted(self):
+        result = app.validate_ai_result({"category":"client", "priority":1,
+            "summary":"Le client demande un devis.", "action":"Envoyer un devis."})
+        self.assertEqual(result["category"], "client")
+        self.assertEqual(result["priority"], 1)
+
+    def test_invalid_ai_result_falls_back_to_review_classification(self):
+        with patch.object(app, "ai_json", side_effect=[{"category":"unknown"}, {"category":"unknown"}]) as mock_ai:
+            with patch.object(app.time, "sleep"):
+                result = app.classify_email({"sender":"Alice", "subject":"Question", "body":"Bonjour"})
+        self.assertEqual(mock_ai.call_count, 2)
+        self.assertEqual(result["category"], "autre")
+        self.assertTrue(result["needs_review"])
+        self.assertEqual(result["action"], "À vérifier")
+
+    def test_reply_delivery_callback_completes_outbox_once(self):
+        con = app.db()
+        email_id = con.execute("SELECT id FROM emails LIMIT 1").fetchone()[0]
+        con.execute("INSERT INTO replies(idempotency_key,email_id,body,state) VALUES(?,?,?,'sending')",
+                    ("outbox-key", email_id, "Approved reply"))
+        con.execute("INSERT INTO replies_outbox(idempotency_key,email_id,body,state) VALUES(?,?,?,'sending')",
+                    ("outbox-key", email_id, "Approved reply"))
+        con.commit()
+        reply_id = con.execute("SELECT id FROM replies WHERE idempotency_key='outbox-key'").fetchone()[0]
+        con.close()
+        state = app.update_reply_delivery({"reply_id":reply_id,"status":"sent","provider_message_id":"gmail-sent-1"})
+        con = app.db()
+        email_status = con.execute("SELECT status FROM emails WHERE id=?", (email_id,)).fetchone()[0]
+        outbox_status = con.execute("SELECT state FROM replies_outbox WHERE idempotency_key='outbox-key'").fetchone()[0]
+        con.close()
+        self.assertEqual(state["state"], "sent")
+        self.assertEqual(state["provider_message_id"], "gmail-sent-1")
+        self.assertEqual((email_status, outbox_status), ("replied", "sent"))
+
 
 if __name__ == "__main__":
     unittest.main()

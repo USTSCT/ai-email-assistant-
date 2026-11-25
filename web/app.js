@@ -44,16 +44,22 @@ function renderThread(data) {
   ].sort((a,b) => new Date(a.at) - new Date(b.at));
   $('#thread-content').innerHTML = events.map(event => event.kind === 'message'
     ? `<article class="message-card"><div class="message-top"><div><strong>${esc(event.value.sender)}</strong><div class="message-meta">Reçu · ${when(event.value.received_at)}</div></div><span>${esc(event.value.category)}</span></div><h3>${esc(event.value.subject)}</h3><p class="message-body">${esc(event.value.body)}</p></article>`
-    : `<article class="message-card sent-reply"><div class="message-top"><strong>Votre réponse</strong><span>${esc(event.value.state)}</span></div><div class="message-meta">${when(event.value.created_at)} · simulation locale</div><p class="message-body">${esc(event.value.body)}</p></article>`).join('');
+    : `<article class="message-card sent-reply"><div class="message-top"><strong>Votre réponse</strong><span>${esc(event.value.state)}</span></div><div class="message-meta">${when(event.value.created_at)}</div><p class="message-body">${esc(event.value.body)}</p></article>`).join('');
 }
 async function openThread(id, thread) {
   selected = id; selectedThread = thread;
   const data = await api('/threads/' + encodeURIComponent(thread));
   renderThread(data);
+  const unresolvedSend = data.replies.some(reply => reply.state === 'sending' || reply.state === 'queued');
+  $('#send').disabled = unresolvedSend;
+  const failed = data.replies.find(reply => reply.state === 'failed');
+  $('#retry-send').hidden = !failed;
+  if(failed) $('#retry-send').dataset.replyId = failed.id;
+  if(unresolvedSend) $('#send-state').textContent='Un envoi est en cours ou son état est incertain. N’envoyez pas une nouvelle copie avant vérification.';
   const draft = data.drafts.find(item => Number(item.email_id) === Number(id));
   $('#reply').value = draft ? draft.body : '';
   $('#tone').value = draft ? draft.tone : 'neutral';
-  $('#send-state').textContent = draft ? `Brouillon enregistré · ${when(draft.updated_at)}` : '';
+  if(!unresolvedSend && !failed) $('#send-state').textContent = draft ? `Brouillon enregistré · ${when(draft.updated_at)}` : '';
   $('#detail').showModal();
 }
 
@@ -66,13 +72,28 @@ $('#refresh').onclick = () => { loadSummary().catch(error => { $('#summary-text'
 $('#close').onclick = $('#close-x').onclick = () => $('#detail').close();
 $('#compose').onclick = () => alert('La composition autonome sera ajoutée dans une prochaine étape. Ouvrez un e-mail pour répondre dans son fil.');
 
+$('#classify').onclick = async () => {
+  if(!selected) return;
+  $('#classify').disabled = true;
+  $('#send-state').textContent = 'Classification en cours…';
+  try {
+    const data = await api(`/emails/${selected}/classify`, {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const c = data.classification;
+    $('#send-state').textContent = c.needs_review
+      ? `Sortie IA invalide après nouvelle tentative · À vérifier · ${c.error || ''}`
+      : `Classé : ${labels[c.category] || c.category} · priorité ${c.priority} · ${c.summary} Action : ${c.action}`;
+    await loadEmails(); await loadSummary();
+  } catch(error) { $('#send-state').textContent = error.message; }
+  finally { $('#classify').disabled = false; }
+};
+
 $('#make-draft').onclick = async () => {
   if(!selected) return;
   $('#make-draft').disabled = true;
   try {
     const data = await api(`/emails/${selected}/draft`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tone:$('#tone').value})});
     $('#reply').value = data.draft;
-    $('#send-state').textContent = 'Brouillon de démonstration enregistré — modifiez-le avant envoi.';
+    $('#send-state').textContent = data.generated_by === 'ai' ? 'Brouillon IA enregistré — relisez et modifiez-le avant envoi.' : 'Brouillon de démonstration enregistré — modifiez-le avant envoi.';
     await loadEmails();
   } catch(error) { $('#send-state').textContent = error.message; }
   finally { $('#make-draft').disabled = false; }
@@ -93,15 +114,49 @@ $('#send').onclick = async () => {
   if(!pendingReplyAttempt || pendingReplyAttempt.emailId !== selected || pendingReplyAttempt.body !== body) {
     pendingReplyAttempt = {emailId:selected, body, key:crypto.randomUUID()};
   }
-  $('#send').disabled = true; $('#send-state').textContent='Envoi de démonstration en cours…';
+  $('#send').disabled = true; $('#retry-send').hidden=true; $('#send-state').textContent='Envoi en cours…';
   try {
-    await api(`/emails/${selected}/reply`, {method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':pendingReplyAttempt.key},body:JSON.stringify({body})});
-    pendingReplyAttempt = null;
-    $('#send-state').textContent='Réponse enregistrée comme envoyée (simulation locale).';
+    const started = await api(`/emails/${selected}/reply`, {method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':pendingReplyAttempt.key},body:JSON.stringify({body})});
+    const final = await waitForReply(started.reply.id);
+    if (final.state === 'sent') {
+      pendingReplyAttempt = null;
+      $('#send-state').textContent='Réponse envoyée dans Gmail.';
+    } else if (final.state === 'failed') {
+      $('#send-state').textContent='Échec confirmé : '+(final.last_error || 'Gmail n’a pas accepté la réponse.');
+      $('#retry-send').dataset.replyId = started.reply.id; $('#retry-send').hidden=false;
+    } else {
+      $('#send-state').textContent='Envoi toujours en cours. Vérifiez Gmail avant toute autre action; le statut est incertain et une nouvelle tentative pourrait envoyer un doublon.';
+      $('#send').disabled=true;
+    }
     renderThread(await api('/threads/' + encodeURIComponent(selectedThread)));
-    $('#reply').value=''; await loadSummary(); await loadEmails();
+    if(final.state === 'sent') $('#reply').value=''; await loadSummary(); await loadEmails();
   } catch(error) { $('#send-state').textContent='Échec : '+error.message; }
-  finally { $('#send').disabled=false; }
+  finally { if($('#send-state').textContent.indexOf('statut est incertain')===-1) $('#send').disabled=false; }
+};
+
+async function waitForReply(replyId) {
+  let result;
+  for(let attempt=0; attempt<12; attempt++) {
+    result = (await api(`/replies/${replyId}`)).reply;
+    if(['sent','failed'].includes(result.state)) return result;
+    await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+  return result;
+}
+
+$('#retry-send').onclick = async () => {
+  const id = $('#retry-send').dataset.replyId;
+  $('#retry-send').disabled=true; $('#send-state').textContent='Nouvelle tentative en cours…';
+  try {
+    const started = await api(`/replies/${id}/retry`, {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const final = await waitForReply(started.reply.id);
+    if(final.state==='sent') { $('#send-state').textContent='Réponse envoyée dans Gmail.'; $('#reply').value=''; $('#retry-send').hidden=true; }
+    else if(final.state==='failed') { $('#send-state').textContent='Échec confirmé : '+(final.last_error||'Gmail n’a pas accepté la réponse.'); }
+    else { $('#send-state').textContent='Envoi toujours en cours. Vérifiez Gmail avant toute autre action.'; }
+    renderThread(await api('/threads/' + encodeURIComponent(selectedThread)));
+    await loadEmails(); await loadSummary();
+  } catch(error) { $('#send-state').textContent=error.message; }
+  finally { $('#retry-send').disabled=false; }
 };
 
 function showWorkspace(user) { $('#login-panel').hidden=true; $('#app-shell').hidden=false; $('#account-name').textContent=user.username; Promise.all([loadSummary(),loadEmails()]).catch(error => { $('#summary-text').textContent='Impossible de joindre le backend : '+error.message; }); }

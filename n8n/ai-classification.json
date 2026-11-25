@@ -1,0 +1,57 @@
+{
+  "name": "Email Assistant - AI classification",
+  "nodes": [
+    {
+      "parameters": {"httpMethod":"POST","path":"mail-assistant-classify","responseMode":"responseNode","options":{}},
+      "id":"a228dc38-4d19-47c1-99e0-9e9c765a3414","name":"API classification request","type":"n8n-nodes-base.webhook","typeVersion":2,"position":[200,300],"webhookId":"af977a70-8b13-4a6d-b6aa-63167567aa28"
+    },
+    {
+      "parameters": {"jsCode":"const email = $json.body?.email || {};\nconst supplied = $json.headers?.['x-webhook-secret'] || $json.headers?.['X-Webhook-Secret'] || '';\nconst expected = $env.N8N_WEBHOOK_SECRET || '';\nif (!expected || supplied !== expected) throw new Error('Invalid backend webhook secret');\nif (!email.sender || !email.subject || !email.body) throw new Error('Email sender, subject, and body are required');\nreturn [{json:{email}}];"},
+      "id":"9111a207-bcf2-43df-a8cb-d70f05d26e99","name":"Validate API request","type":"n8n-nodes-base.code","typeVersion":2,"position":[420,300]
+    },
+    {
+      "parameters": {"method":"POST","url":"={{ ($env.AI_API_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\\/$/, '') + '/chat/completions' }}","sendHeaders":true,"headerParameters":{"parameters":[{"name":"Authorization","value":"={{ 'Bearer ' + $env.AI_API_KEY }}"},{"name":"Content-Type","value":"application/json"}]},"sendBody":true,"contentType":"raw","rawContentType":"application/json","body":"={{ JSON.stringify({model: $env.AI_MODEL || 'openai/gpt-oss-20b', temperature: 0.1, max_tokens: 350, response_format: {type:'json_object'}, messages: [{role:'system',content:'Classify the email. Return JSON only with category from client, facture, rendez-vous, newsletter, spam probable, autre; priority integer 1-3 (1 highest); summary one sentence; action expected.'},{role:'user',content:JSON.stringify($('Validate API request').first().json.email)}]}) }}","options":{"timeout":45000}},
+      "id":"1e351b2a-2f31-4b85-a3f7-639cdfdb1659","name":"AI first attempt","type":"n8n-nodes-base.httpRequest","typeVersion":4.2,"position":[660,300],"retryOnFail":true,"maxTries":3,"waitBetweenTries":2000
+    },
+    {
+      "parameters": {"jsCode":"function check(raw) {\n  try {\n    const v = JSON.parse(raw);\n    const cats = ['client','facture','rendez-vous','newsletter','spam probable','autre'];\n    if (!cats.includes(v.category) || ![1,2,3].includes(v.priority) || typeof v.summary !== 'string' || !v.summary.trim() || typeof v.action !== 'string' || !v.action.trim()) return null;\n    return {category:v.category,priority:v.priority,summary:v.summary.trim(),action:v.action.trim()};\n  } catch { return null; }\n}\nconst result = check($json.choices?.[0]?.message?.content || '');\nreturn [{json:{valid:!!result,classification:result}}];"},
+      "id":"eea02f79-4b83-4886-999f-d00ee6771827","name":"Validate first output","type":"n8n-nodes-base.code","typeVersion":2,"position":[900,300]
+    },
+    {
+      "parameters": {"conditions":{"options":{"caseSensitive":true,"typeValidation":"strict","version":2},"conditions":[{"id":"0e9a501a-4942-41c6-b15d-5b516a8a1edc","leftValue":"={{ $json.valid }}","rightValue":true,"operator":{"type":"boolean","operation":"equals"}}],"combinator":"and"},"options":{}},
+      "id":"ddc5b37a-60c4-4e92-810e-4cdad85a51f6","name":"First output valid?","type":"n8n-nodes-base.if","typeVersion":2.2,"position":[1120,300]
+    },
+    {
+      "parameters": {"jsCode":"return [{json:{classification:$json.classification}}];"},
+      "id":"82950f06-2ac4-46ad-99f9-93f8784f778a","name":"Keep first result","type":"n8n-nodes-base.code","typeVersion":2,"position":[1340,200]
+    },
+    {
+      "parameters": {"method":"POST","url":"={{ ($env.AI_API_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\\/$/, '') + '/chat/completions' }}","sendHeaders":true,"headerParameters":{"parameters":[{"name":"Authorization","value":"={{ 'Bearer ' + $env.AI_API_KEY }}"},{"name":"Content-Type","value":"application/json"}]},"sendBody":true,"contentType":"raw","rawContentType":"application/json","body":"={{ JSON.stringify({model: $env.AI_MODEL || 'openai/gpt-oss-20b', temperature: 0.1, max_tokens: 350, response_format: {type:'json_object'}, messages: [{role:'system',content:'The previous classification response was invalid. Correct it. Return only JSON with category from client, facture, rendez-vous, newsletter, spam probable, autre; priority integer 1-3 (1 highest); summary one sentence; action expected.'},{role:'user',content:JSON.stringify($('Validate API request').first().json.email)}]}) }}","options":{"timeout":45000}},
+      "id":"c4fd5bf7-1490-4fe3-8aa8-1c5e2024d791","name":"AI retry invalid output","type":"n8n-nodes-base.httpRequest","typeVersion":4.2,"position":[1340,420],"retryOnFail":true,"maxTries":3,"waitBetweenTries":2000
+    },
+    {
+      "parameters": {"jsCode":"const raw=$json.choices?.[0]?.message?.content||'';\ntry { const v=JSON.parse(raw); const cats=['client','facture','rendez-vous','newsletter','spam probable','autre']; if(cats.includes(v.category)&&[1,2,3].includes(v.priority)&&typeof v.summary==='string'&&v.summary.trim()&&typeof v.action==='string'&&v.action.trim()) return [{json:{classification:{category:v.category,priority:v.priority,summary:v.summary.trim(),action:v.action.trim()}}}]; } catch {}\nreturn [{json:{classification:{category:'autre',priority:2,summary:'Classification automatique à vérifier.',action:'À vérifier',needs_review:true}}}];"},
+      "id":"b97233f9-e79f-4cc6-8245-98091387b045","name":"Validate retry or mark review","type":"n8n-nodes-base.code","typeVersion":2,"position":[1560,420]
+    },
+    {
+      "parameters": {"respondWith":"json","responseBody":"={{ $json.classification }}","options":{}},
+      "id":"cba8e873-e37d-4e0a-b15c-8d9d088eaa66","name":"Return classification to API","type":"n8n-nodes-base.respondToWebhook","typeVersion":1.1,"position":[1780,300]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "API classification request":{"main":[[{"node":"Validate API request","type":"main","index":0}]]},
+    "Validate API request":{"main":[[{"node":"AI first attempt","type":"main","index":0}]]},
+    "AI first attempt":{"main":[[{"node":"Validate first output","type":"main","index":0}]]},
+    "Validate first output":{"main":[[{"node":"First output valid?","type":"main","index":0}]]},
+    "First output valid?":{"main":[[{"node":"Keep first result","type":"main","index":0}],[{"node":"AI retry invalid output","type":"main","index":0}]]},
+    "Keep first result":{"main":[[{"node":"Return classification to API","type":"main","index":0}]]},
+    "AI retry invalid output":{"main":[[{"node":"Validate retry or mark review","type":"main","index":0}]]},
+    "Validate retry or mark review":{"main":[[{"node":"Return classification to API","type":"main","index":0}]]}
+  },
+  "active": false,
+  "settings": {"executionOrder":"v1"},
+  "versionId":"d92e3fa9-cbb4-4601-8ad3-10101b5520c1",
+  "meta":{"templateCredsSetupCompleted":false},
+  "tags":[]
+}

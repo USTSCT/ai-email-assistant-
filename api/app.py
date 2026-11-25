@@ -5,6 +5,9 @@ import hashlib
 import hmac
 import secrets
 import sqlite3
+import time
+import urllib.request
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,8 +54,90 @@ def db():
       CREATE TABLE IF NOT EXISTS sync_state (
         id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS replies_outbox (
+        id INTEGER PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+        email_id INTEGER NOT NULL REFERENCES emails(id), body TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+        provider_message_id TEXT, last_error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
     """)
+    # Migrate databases created by earlier versions without discarding user data.
+    columns = {row[1] for row in con.execute("PRAGMA table_info(emails)")}
+    if "recipient" not in columns:
+        con.execute("ALTER TABLE emails ADD COLUMN recipient TEXT NOT NULL DEFAULT ''")
     return con
+
+AI_CATEGORIES = ("client", "facture", "rendez-vous", "newsletter", "spam probable", "autre")
+
+def validate_ai_result(value):
+    """Validate the strict classification schema before it reaches the database."""
+    if not isinstance(value, dict):
+        raise ValueError("AI result must be a JSON object")
+    category = value.get("category")
+    priority = value.get("priority")
+    summary = value.get("summary")
+    action = value.get("action")
+    if category not in AI_CATEGORIES:
+        raise ValueError("AI result has an unsupported category")
+    if isinstance(priority, bool) or priority not in (1, 2, 3):
+        raise ValueError("AI priority must be 1, 2, or 3")
+    if not isinstance(summary, str) or not summary.strip() or len(summary) > 500:
+        raise ValueError("AI summary must be a short non-empty sentence")
+    if not isinstance(action, str) or not action.strip() or len(action) > 500:
+        raise ValueError("AI action must be a short non-empty string")
+    return {"category": category, "priority": priority, "summary": summary.strip(), "action": action.strip()}
+
+def ai_json(prompt, system, max_tokens=350):
+    """Call an OpenAI-compatible chat endpoint. Secrets stay in environment variables."""
+    api_key = os.environ.get("AI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("AI_API_KEY is not configured")
+    base = os.environ.get("AI_API_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+    model = os.environ.get("AI_MODEL", "openai/gpt-oss-20b")
+    payload = {"model": model, "temperature": 0.1, "max_tokens": max_tokens,
+               "response_format": {"type": "json_object"},
+               "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+    request = urllib.request.Request(base + "/chat/completions", data=json.dumps(payload).encode(),
+        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}, method="POST")
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                result = json.loads(response.read())
+            break
+        except urllib.error.HTTPError as error:
+            if error.code != 429 or attempt == 2:
+                raise
+            try: delay = min(30, max(1, int(error.headers.get("Retry-After", "2"))))
+            except (TypeError, ValueError): delay = 2
+            time.sleep(delay)
+    content = result["choices"][0]["message"]["content"]
+    return json.loads(content)
+
+def classify_email(email):
+    prompt = json.dumps({"sender": email["sender"], "subject": email["subject"], "body": email["body"][:8000]}, ensure_ascii=False)
+    system = ("Classify this email. Return only JSON with category (one of: " + ", ".join(AI_CATEGORIES) +
+              "), priority (integer 1-3 where 1 is highest), summary (one sentence), action (expected action).")
+    last_error = None
+    for attempt in range(2):
+        try:
+            return validate_ai_result(ai_json(prompt, system))
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            last_error = exc
+            if attempt == 0:
+                time.sleep(0.5)
+    # Never present invalid model output as a confident classification.
+    return {"category": "autre", "priority": 2, "summary": "Classification automatique à vérifier.",
+            "action": "À vérifier", "needs_review": True, "error": str(last_error)}
+
+def make_ai_draft(email, tone):
+    tone_names = {"formal": "formal", "neutral": "neutral", "short": "brief"}
+    result = ai_json(json.dumps({"sender": email["sender"], "subject": email["subject"], "body": email["body"][:8000], "tone": tone_names[tone]}, ensure_ascii=False),
+        "Write a reply draft in the same language as the email. Return JSON only: {\"draft\": string}. Never claim an action was completed unless the email says so. The user must review and send it.", max_tokens=500)
+    draft = result.get("draft") if isinstance(result, dict) else None
+    if not isinstance(draft, str) or not draft.strip() or len(draft) > 20000:
+        raise ValueError("AI returned an invalid draft")
+    return draft.strip()
 
 def ingest_batch(data):
     """Persist one validated Gmail batch and advance its cursor atomically."""
@@ -221,6 +306,83 @@ def password_matches(password, salt, expected_hash):
     actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PASSWORD_ROUNDS)
     return hmac.compare_digest(actual, expected_hash)
 
+def reply_state(reply_id):
+    con = db()
+    row = con.execute("SELECT r.id,r.state,r.created_at,o.attempts,o.last_error,o.provider_message_id FROM replies r LEFT JOIN replies_outbox o ON o.idempotency_key=r.idempotency_key WHERE r.id=?", (reply_id,)).fetchone()
+    con.close()
+    return dict(row) if row else None
+
+def dispatch_reply(reply_id):
+    """Send an approved outbox item to the n8n webhook exactly once per attempt."""
+    con = db()
+    row = con.execute("""SELECT r.id,r.idempotency_key,r.email_id,r.body,e.gmail_message_id,e.thread_id,e.subject
+        FROM replies r JOIN emails e ON e.id=r.email_id WHERE r.id=?""", (reply_id,)).fetchone()
+    if row is None:
+        con.close(); return False
+    secret = os.environ.get("N8N_WEBHOOK_SECRET", "")
+    endpoint = os.environ.get("N8N_SEND_WEBHOOK_URL", "http://n8n:5678/webhook/mail-assistant-send")
+    if not secret:
+        con.execute("UPDATE replies SET state='failed' WHERE id=?", (reply_id,))
+        con.execute("UPDATE replies_outbox SET state='failed',last_error='Webhook secret is not configured',updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?", (row["idempotency_key"],))
+        con.commit(); con.close(); return False
+    con.execute("UPDATE replies SET state='sending' WHERE id=?", (reply_id,))
+    con.execute("UPDATE replies_outbox SET state='sending',attempts=attempts+1,last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?", (row["idempotency_key"],))
+    con.commit(); con.close()
+    payload = {"reply_id": row["id"], "idempotency_key": row["idempotency_key"],
+        "email_id": row["email_id"], "gmail_message_id": row["gmail_message_id"],
+        "thread_id": row["thread_id"], "subject": row["subject"], "body": row["body"]}
+    request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(),
+        headers={"Content-Type":"application/json", "X-Webhook-Secret":secret}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return 200 <= response.status < 300
+    except urllib.error.HTTPError as error:
+        # A definitive HTTP rejection means the workflow did not accept the request.
+        con = db()
+        con.execute("UPDATE replies SET state='failed' WHERE id=? AND state='sending'", (reply_id,))
+        con.execute("UPDATE replies_outbox SET state='failed',last_error=?,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND state='sending'", (f"n8n rejected the request (HTTP {error.code})", row["idempotency_key"]))
+        con.commit(); con.close()
+        return False
+    except (urllib.error.URLError, TimeoutError):
+        # Keep 'sending': a timeout is ambiguous, and a blind retry could send twice.
+        return False
+
+def update_reply_delivery(data):
+    reply_id = data.get("reply_id")
+    status = data.get("status")
+    if not isinstance(reply_id, int) or status not in ("sent", "failed"):
+        raise ValueError("reply_id and a sent/failed status are required")
+    error = str(data.get("error", ""))[:300]
+    provider_id = str(data.get("provider_message_id", ""))[:200]
+    con = db()
+    row = con.execute("SELECT email_id,idempotency_key FROM replies WHERE id=?", (reply_id,)).fetchone()
+    if row is None:
+        con.close(); raise ValueError("Reply not found")
+    con.execute("UPDATE replies SET state=? WHERE id=?", (status, reply_id))
+    con.execute("""UPDATE replies_outbox SET state=?,last_error=?,provider_message_id=?,updated_at=CURRENT_TIMESTAMP
+        WHERE idempotency_key=?""", (status, error or None, provider_id or None, row["idempotency_key"]))
+    if status == "sent":
+        con.execute("UPDATE emails SET status='replied' WHERE id=?", (row["email_id"],))
+        con.execute("DELETE FROM drafts WHERE email_id=?", (row["email_id"],))
+    con.commit(); con.close()
+    return reply_state(reply_id)
+
+def classify_via_n8n(email):
+    secret = os.environ.get("N8N_WEBHOOK_SECRET", "")
+    if not secret:
+        raise RuntimeError("N8N_WEBHOOK_SECRET is not configured")
+    endpoint = os.environ.get("N8N_CLASSIFY_WEBHOOK_URL", "http://n8n:5678/webhook/mail-assistant-classify")
+    payload = json.dumps({"email": {"sender":email["sender"], "subject":email["subject"], "body":email["body"][:8000]}}).encode()
+    request = urllib.request.Request(endpoint, data=payload,
+        headers={"Content-Type":"application/json", "X-Webhook-Secret":secret}, method="POST")
+    with urllib.request.urlopen(request, timeout=60) as response:
+        result = json.loads(response.read())
+    if isinstance(result, dict) and isinstance(result.get("classification"), dict): result = result["classification"]
+    validated = validate_ai_result(result)
+    if isinstance(result, dict) and result.get("needs_review"):
+        validated.update({"needs_review": True, "error": str(result.get("error", "Invalid output after retry"))[:300]})
+    return validated
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Avoid logging request bodies, email content, or credentials.
@@ -273,6 +435,15 @@ class Handler(BaseHTTPRequestHandler):
             if not expected or not hmac.compare_digest(self.headers.get("X-Webhook-Secret", ""), expected):
                 return self.send_json(401, {"error": "Invalid webhook credentials"})
             return self.send_json(200, sync_status())
+        if url.path == "/api/internal/sync/metrics":
+            expected = os.environ.get("N8N_WEBHOOK_SECRET", "")
+            if not expected or not hmac.compare_digest(self.headers.get("X-Webhook-Secret", ""), expected):
+                return self.send_json(401, {"error": "Invalid webhook credentials"})
+            con = db()
+            rows = con.execute("SELECT id,status,started_at,completed_at,imported,duplicates FROM sync_runs ORDER BY id DESC LIMIT 20").fetchall()
+            count = con.execute("SELECT COUNT(*) FROM emails WHERE gmail_message_id LIKE 'demo-message-%'").fetchone()[0]
+            con.close()
+            return self.send_json(200, {"demo_message_count": count, "runs": [dict(row) for row in rows]})
         if url.path == "/api/auth/me":
             user = self.require_user()
             if user is None: return
@@ -307,10 +478,33 @@ class Handler(BaseHTTPRequestHandler):
             thread = load_thread(thread_id)
             if not thread["messages"]: return self.send_json(404, {"error": "Thread not found"})
             return self.send_json(200, thread)
+        if url.path.startswith("/api/replies/"):
+            try: reply_id = int(url.path.rsplit("/", 1)[-1])
+            except ValueError: con.close(); return self.send_json(404, {"error": "Reply not found"})
+            con.close(); state = reply_state(reply_id)
+            if state is None: return self.send_json(404, {"error": "Reply not found"})
+            return self.send_json(200, {"reply": state})
         con.close(); self.send_json(404, {"error": "Not found"})
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/internal/replies/status":
+            expected = os.environ.get("N8N_WEBHOOK_SECRET", "")
+            if not expected or not hmac.compare_digest(self.headers.get("X-Webhook-Secret", ""), expected):
+                return self.send_json(401, {"error": "Invalid webhook credentials"})
+            try: result = update_reply_delivery(self.body_json())
+            except (ValueError, TypeError) as error: return self.send_json(400, {"error": str(error)})
+            return self.send_json(200, {"reply": result})
+        if path == "/api/internal/workflow-error":
+            expected = os.environ.get("N8N_WEBHOOK_SECRET", "")
+            if not expected or not hmac.compare_digest(self.headers.get("X-Webhook-Secret", ""), expected):
+                return self.send_json(401, {"error": "Invalid webhook credentials"})
+            try: error_data = self.body_json()
+            except Exception: return self.send_json(400, {"error": "Invalid JSON"})
+            workflow = str(error_data.get("workflow", "n8n workflow"))[:80]
+            message = str(error_data.get("message", "Unknown workflow failure"))[:200]
+            record_sync_failure(f"{workflow}: {message}")
+            return self.send_json(202, {"recorded": True})
         if path == "/api/internal/sync/batch":
             expected = os.environ.get("N8N_WEBHOOK_SECRET", "")
             supplied = self.headers.get("X-Webhook-Secret", "")
@@ -365,28 +559,68 @@ class Handler(BaseHTTPRequestHandler):
             if tone not in ("formal", "neutral", "short"):
                 return self.send_json(400, {"error": "Tone must be formal, neutral, or short"})
             body = str(data.get("body", "")).strip()
+            generated_by_ai = False
             if not body:
-                lead = {"formal": "Bonjour,\n\nNous vous remercions pour votre message. ", "short": "Bonjour, merci pour votre message. ", "neutral": "Bonjour,\n\nMerci pour votre message. "}[tone]
-                body = lead + "Nous avons bien pris connaissance de votre demande concernant « " + row["subject"] + " ». Nous revenons vers vous rapidement.\n\nCordialement"
+                if os.environ.get("AI_API_KEY", "").strip():
+                    try:
+                        body = make_ai_draft(row, tone)
+                        generated_by_ai = True
+                    except (RuntimeError, ValueError, urllib.error.URLError, json.JSONDecodeError):
+                        return self.send_json(502, {"error": "AI draft generation failed; your email was not sent"})
+                else:
+                    lead = {"formal": "Bonjour,\n\nNous vous remercions pour votre message. ", "short": "Bonjour, merci pour votre message. ", "neutral": "Bonjour,\n\nMerci pour votre message. "}[tone]
+                    body = lead + "Nous avons bien pris connaissance de votre demande concernant « " + row["subject"] + " ». Nous revenons vers vous rapidement.\n\nCordialement"
             if len(body) > 20_000:
                 return self.send_json(400, {"error": "Draft is too long"})
             saved = save_draft(email_id, body, tone)
-            return self.send_json(200, {"draft": body, "saved": True, "draft_record": saved})
+            return self.send_json(200, {"draft": body, "saved": True, "generated_by": "ai" if generated_by_ai else "demo_or_user", "draft_record": saved})
+        if path.startswith("/api/emails/") and path.endswith("/classify"):
+            email_id = path.split("/")[3]
+            con = db(); row = con.execute("SELECT * FROM emails WHERE id=?", (email_id,)).fetchone()
+            if row is None:
+                con.close(); return self.send_json(404, {"error": "Email not found"})
+            try:
+                result = classify_via_n8n(row)
+                con.execute("UPDATE emails SET category=?,priority=?,summary=?,action=? WHERE id=?",
+                    (result["category"], result["priority"], result["summary"], result["action"], email_id))
+                con.commit(); con.close()
+                return self.send_json(200, {"classification": result})
+            except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError) as error:
+                con.close()
+                return self.send_json(502, {"error": "Classification provider failed", "needs_review": True})
         if path.startswith("/api/emails/") and path.endswith("/reply"):
             email_id = path.split("/")[3]; key = self.headers.get("Idempotency-Key") or data.get("idempotencyKey")
             body = str(data.get("body", "")).strip()
             if not key: return self.send_json(400, {"error": "Idempotency-Key header is required"})
             if not body: return self.send_json(400, {"error": "Reply body is required"})
+            if len(body) > 20_000: return self.send_json(400, {"error": "Reply is too long"})
             con = db()
             try:
-                con.execute("INSERT INTO replies(idempotency_key,email_id,body,state) VALUES(?,?,?,'sent')", (key, email_id, body))
-                con.execute("UPDATE emails SET status='replied' WHERE id=?", (email_id,))
-                con.execute("DELETE FROM drafts WHERE email_id=?", (email_id,)); con.commit()
-                reply = con.execute("SELECT * FROM replies WHERE idempotency_key=?", (key,)).fetchone()
-                con.close(); return self.send_json(201, {"reply": dict(reply), "demo": True})
+                email = con.execute("SELECT id FROM emails WHERE id=?", (email_id,)).fetchone()
+                if email is None: con.close(); return self.send_json(404, {"error":"Email not found"})
+                con.execute("INSERT INTO replies(idempotency_key,email_id,body,state) VALUES(?,?,?,'queued')", (key, email_id, body))
+                con.execute("INSERT INTO replies_outbox(idempotency_key,email_id,body,state) VALUES(?,?,?,'queued')", (key, email_id, body))
+                con.commit()
+                reply_id = con.execute("SELECT id FROM replies WHERE idempotency_key=?", (key,)).fetchone()[0]
+                con.close()
+                accepted = dispatch_reply(reply_id)
+                state = reply_state(reply_id)
+                return self.send_json(202, {"reply": state, "accepted": accepted, "demo": False})
             except sqlite3.IntegrityError:
-                reply = con.execute("SELECT * FROM replies WHERE idempotency_key=?", (key,)).fetchone(); con.close()
-                return self.send_json(200, {"reply": dict(reply) if reply else None, "duplicate": True, "demo": True})
+                reply = con.execute("SELECT id FROM replies WHERE idempotency_key=?", (key,)).fetchone(); con.close()
+                return self.send_json(200, {"reply": reply_state(reply["id"]) if reply else None, "duplicate": True, "demo": False})
+        if path.startswith("/api/replies/") and path.endswith("/retry"):
+            try: reply_id = int(path.split("/")[3])
+            except (ValueError, IndexError): return self.send_json(404, {"error":"Reply not found"})
+            con = db()
+            row = con.execute("SELECT state FROM replies WHERE id=?", (reply_id,)).fetchone()
+            if row is None: con.close(); return self.send_json(404, {"error":"Reply not found"})
+            if row["state"] != "failed": con.close(); return self.send_json(409, {"error":"Only a confirmed failed reply can be retried"})
+            con.execute("UPDATE replies SET state='queued' WHERE id=? AND state='failed'", (reply_id,))
+            con.execute("UPDATE replies_outbox SET state='queued',last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=(SELECT idempotency_key FROM replies WHERE id=?)", (reply_id,))
+            con.commit(); con.close()
+            accepted = dispatch_reply(reply_id)
+            return self.send_json(202, {"reply": reply_state(reply_id), "accepted": accepted})
         self.send_json(404, {"error": "Not found"})
 
     def do_POST_seed(self): pass

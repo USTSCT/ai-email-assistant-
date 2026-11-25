@@ -29,7 +29,7 @@
           "parameters": [
             {
               "name": "X-Webhook-Secret",
-              "value": "REPLACE_WITH_N8N_WEBHOOK_SECRET"
+              "value": "={{ $env.N8N_WEBHOOK_SECRET }}"
             }
           ]
         },
@@ -48,7 +48,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const saved = $json.cursor;\nconst now = new Date();\n// Bootstrap the first run with the last 30 days. On later runs, overlap by one minute\n// because Gmail's after: search has second-level boundaries. API IDs deduplicate repeats.\nconst start = saved ? new Date(Date.parse(saved) - 60_000) : new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);\nreturn [{ json: { receivedAfter: start.toISOString(), nextCursor: now.toISOString() } }];"
+        "jsCode": "const saved = $json.cursor;\nconst now = new Date();\n// Backfill at least 30 days on every run so an old empty run cannot hide mail.\n// Gmail message IDs are unique in the API, so the overlap does not create duplicates.\nconst backfill = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);\nconst incremental = saved ? new Date(Date.parse(saved) - 60_000) : backfill;\nconst start = incremental < backfill ? incremental : backfill;\nreturn [{ json: { receivedAfter: start.toISOString(), nextCursor: now.toISOString() } }];"
       },
       "id": "a2692ba4-9960-4233-9ccb-8178c9fc8211",
       "name": "Prepare time cursor",
@@ -105,7 +105,7 @@
           "parameters": [
             {
               "name": "X-Webhook-Secret",
-              "value": "REPLACE_WITH_N8N_WEBHOOK_SECRET"
+              "value": "={{ $env.N8N_WEBHOOK_SECRET }}"
             }
           ]
         },
