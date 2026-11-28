@@ -5,7 +5,7 @@ import os
 import runpy
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from api import app
 
@@ -158,6 +158,16 @@ class MailAssistantTests(unittest.TestCase):
             app.ingest_batch({"messages":[{"gmail_message_id":"missing-fields"}], "next_cursor":"bad-cursor"})
         self.assertIsNone(app.sync_status()["cursor"])
 
+    def test_intermediate_batch_does_not_advance_cursor(self):
+        message = {"gmail_message_id":"gmail-partial", "thread_id":"thread-partial", "sender":"Alice",
+                   "subject":"Bonjour", "body":"Contenu", "received_at":"2024-06-15T10:00:00Z"}
+        first = app.ingest_batch({"messages":[message]})
+        self.assertFalse(first["cursor_advanced"])
+        self.assertIsNone(app.sync_status()["cursor"])
+        final = app.ingest_batch({"messages":[], "next_cursor":"cursor-complete"})
+        self.assertTrue(final["cursor_advanced"])
+        self.assertEqual(app.sync_status()["cursor"], "cursor-complete")
+
     def test_webhook_rejects_missing_or_wrong_secret(self):
         for secret in ("", "incorrect"):
             handler = object.__new__(app.Handler)
@@ -200,6 +210,43 @@ class MailAssistantTests(unittest.TestCase):
         self.assertEqual(state["state"], "sent")
         self.assertEqual(state["provider_message_id"], "gmail-sent-1")
         self.assertEqual((email_status, outbox_status), ("replied", "sent"))
+        # A delayed failure event must not make a confirmed delivery retryable.
+        state = app.update_reply_delivery({"reply_id":reply_id,"status":"failed","error":"late failure callback"})
+        self.assertEqual(state["state"], "sent")
+
+    def test_outbox_dispatch_claims_an_attempt_only_once(self):
+        con = app.db()
+        email_id = con.execute("SELECT id FROM emails LIMIT 1").fetchone()[0]
+        con.execute("INSERT INTO replies(idempotency_key,email_id,body,state) VALUES(?,?,?,'queued')",
+                    ("dispatch-key", email_id, "Approved reply"))
+        con.execute("INSERT INTO replies_outbox(idempotency_key,email_id,body,state) VALUES(?,?,?,'queued')",
+                    ("dispatch-key", email_id, "Approved reply"))
+        reply_id = con.execute("SELECT id FROM replies WHERE idempotency_key='dispatch-key'").fetchone()[0]
+        con.commit(); con.close()
+
+        with patch.dict(os.environ, {"N8N_WEBHOOK_SECRET":"test-shared-secret",
+                                    "N8N_SEND_WEBHOOK_URL":"http://n8n.test/webhook"}):
+            response = MagicMock(status=202)
+            response.__enter__.return_value = response
+            with patch.object(app.urllib.request, "urlopen", return_value=response) as send:
+                self.assertTrue(app.dispatch_reply(reply_id))
+                self.assertFalse(app.dispatch_reply(reply_id))
+                self.assertEqual(send.call_count, 1)
+
+        state = app.reply_state(reply_id)
+        self.assertEqual(state["state"], "sending")
+        self.assertEqual(state["attempts"], 1)
+
+    def test_offer_question_is_explicitly_classified_as_a_client_request(self):
+        with patch.object(app, "ai_json", return_value={
+            "category":"client", "priority":2,
+            "summary":"La personne demande des informations sur une offre.",
+            "action":"Répondre avec les détails de l’offre."
+        }) as ai:
+            result = app.classify_email({"sender":"Camille", "subject":"Question sur votre offre", "body":"Bonjour"})
+        self.assertEqual(result["category"], "client")
+        system_prompt = ai.call_args.args[1]
+        self.assertIn("questions about an offer", system_prompt)
 
 
 if __name__ == "__main__":

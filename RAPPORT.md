@@ -1,5 +1,13 @@
 # Assistant de boîte mail — rapport de projet
 
+## Mise à jour — 28 novembre 2026
+
+Le correctif récent ferme le risque de double déclenchement concurrent dans l'outbox, empêche le journal HTTP d'enregistrer les termes de recherche, borne la taille des requêtes et évite qu'un callback tardif remplace un état « envoyé » par « échoué ». Les exports IA reconnaissent maintenant les variantes courantes de JSON du fournisseur et précisent qu'une question sur une offre relève d'un client. Le workflow de synchronisation segmente les résultats en lots de 100 maximum et ne déplace le curseur qu'à la fin du dernier lot; les lots précédents peuvent être rejoués grâce à la déduplication par identifiant Gmail.
+
+Vérification locale du code: **19 tests réussis** le 28 novembre 2026. Tous les exports `.json` de n8n ont été analysés comme JSON valide. Aucun test de conteneur n'a pu être effectué pendant cette session: le moteur Docker n'était pas accessible (`dockerDesktopLinuxEngine`). Les workflows corrigés n'ont donc pas été réimportés ou exécutés dans n8n local. Aucun courriel n'a été envoyé.
+
+Les mesures listées plus bas sont des résultats historiques du 25 novembre, pas une validation de ces dernières modifications. À faire: démarrer Docker Desktop, redémarrer l'application, importer/revérifier les exports locaux, assigner le gestionnaire d'erreurs, puis faire les mesures contrôlées du lot de 30 nouveaux messages, de l'IA et des callbacks Gmail. Toute réponse réelle doit être relue avant l'envoi.
+
 ## Installation depuis un dépôt vierge
 
 1. Installer Docker Desktop et démarrer son moteur. Sur Windows, activer WSL 2 / Virtual Machine Platform si Docker le demande.

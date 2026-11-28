@@ -1,14 +1,69 @@
 {
   "name": "Email Assistant - workflow error reporting",
   "nodes": [
-    {"parameters":{},"id":"c5d63c74-34f5-4cd4-a785-b8eb685928f3","name":"Workflow Error Trigger","type":"n8n-nodes-base.errorTrigger","typeVersion":1,"position":[220,300]},
-    {"parameters":{"method":"POST","url":"http://app:8000/api/internal/workflow-error","sendHeaders":true,"headerParameters":{"parameters":[{"name":"X-Webhook-Secret","value":"={{ $env.N8N_WEBHOOK_SECRET }}"}]},"sendBody":true,"contentType":"raw","rawContentType":"application/json","body":"={{ JSON.stringify({workflow:$json.workflow?.name || 'unknown workflow', message:$json.execution?.error?.message || 'workflow execution failed'}) }}","options":{"timeout":30000}},"id":"01fc847d-421b-4955-a6df-0470da1d67ef","name":"Record sanitized failure","type":"n8n-nodes-base.httpRequest","typeVersion":4.2,"position":[500,300]}
+    {
+      "parameters": {},
+      "id": "c5d63c74-34f5-4cd4-a785-b8eb685928f3",
+      "name": "Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://app:8000/api/internal/workflow-error",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({workflow:$json.workflow?.name || 'unknown workflow', message:'workflow execution failed; inspect the n8n execution privately'}) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "01fc847d-421b-4955-a6df-0470da1d67ef",
+      "name": "Record sanitized failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        300
+      ]
+    }
   ],
-  "pinData":{},
-  "connections":{"Workflow Error Trigger":{"main":[[{"node":"Record sanitized failure","type":"main","index":0}]]}},
-  "active":false,
-  "settings":{"executionOrder":"v1"},
-  "versionId":"42dfb7d9-90d5-4c55-9373-48260bf582a8",
-  "meta":{"templateCredsSetupCompleted":false},
-  "tags":[]
+  "pinData": {},
+  "connections": {
+    "Workflow Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Record sanitized failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "42dfb7d9-90d5-4c55-9373-48260bf582a8",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
 }

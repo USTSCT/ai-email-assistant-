@@ -1,0 +1,299 @@
+{
+  "name": "Email Assistant - Hosted AI classification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mail-assistant-classify",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "a228dc38-4d19-47c1-99e0-9e9c765a3414",
+      "name": "API classification request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "af977a70-8b13-4a6d-b6aa-63167567aa28"
+    },
+    {
+      "parameters": {
+        "jsCode": "const email = $json.body?.email || {};\nif (!email.sender || !email.subject || !email.body) throw new Error('Email sender, subject, and body are required');\nreturn [{json:{email}}];"
+      },
+      "id": "9111a207-bcf2-43df-a8cb-d70f05d26e99",
+      "name": "Validate API request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({model: 'nvidia/nemotron-3.5-bolt-e4b', temperature: 0.1, max_tokens: 350, response_format: {type:'json_object'}, messages: [{role:'system',content:'Classify this email. Use 'client' for current or prospective customer questions, including questions about an offer, product, service, quote, or sales inquiry. Use 'facture' for billing and payment, 'rendez-vous' for scheduling, 'newsletter' for subscriptions, 'spam probable' for unsolicited spam, and 'autre' only when none of those fit. Return JSON only with category from client, facture, rendez-vous, newsletter, spam probable, autre; priority integer 1-3 (1 highest); summary one sentence; action expected.'},{role:'user',content:JSON.stringify($('Validate API request').first().json.email)}]}) }}",
+        "options": {
+          "timeout": 45000
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "id": "1e351b2a-2f31-4b85-a3f7-639cdfdb1659",
+      "name": "AI first attempt",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "function parseModel(value) {\n  if (value && typeof value === 'object') return value;\n  const text = String(value ?? '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').replace(/```(?:json)?/gi, '').trim();\n  try { return JSON.parse(text); } catch {}\n  const start = text.indexOf('{');\n  if (start < 0) return null;\n  let depth = 0, quoted = false, escaped = false;\n  for (let i = start; i < text.length; i++) {\n    const ch = text[i];\n    if (quoted) { if (escaped) escaped = false; else if (ch === '\\\\') escaped = true; else if (ch === '\"') quoted = false; continue; }\n    if (ch === '\"') quoted = true;\n    else if (ch === '{') depth++;\n    else if (ch === '}' && --depth === 0) { try { return JSON.parse(text.slice(start, i + 1)); } catch { return null; } }\n  }\n  return null;\n}\nfunction normalized(raw) {\n  const parsed = parseModel(raw);\n  const v = parsed?.classification ?? parsed?.result ?? parsed?.data ?? parsed;\n  if (!v || typeof v !== 'object') return null;\n  const names = {client:'client',customer:'client',facture:'facture',invoice:'facture',billing:'facture','rendez-vous':'rendez-vous',appointment:'rendez-vous',meeting:'rendez-vous',newsletter:'newsletter',spam:'spam probable',junk:'spam probable','spam probable':'spam probable',autre:'autre',other:'autre',unknown:'autre'};\n  const category = names[String(v.category ?? v.categorie ?? '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().trim()];\n  const priority = ({high:1,urgent:1,medium:2,normal:2,low:3}[String(v.priority ?? '').toLowerCase().trim()] ?? Number(v.priority));\n  const summary = String(v.summary ?? v.resume ?? v.synthese ?? '').trim();\n  const action = String(v.action ?? v.action_expected ?? v.expected_action ?? v.next_action ?? v.expectedAction ?? '').trim();\n  if (!category || ![1,2,3].includes(priority) || !summary || !action) return null;\n  return {category,priority,summary:summary.slice(0,500),action:action.slice(0,500)};\n}\nconst result = normalized($json.choices?.[0]?.message?.content ?? $json.output ?? $json.content ?? '');\nreturn [{json:{valid:!!result,classification:result}}];"
+      },
+      "id": "eea02f79-4b83-4886-999f-d00ee6771827",
+      "name": "Validate first output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0e9a501a-4942-41c6-b15d-5b516a8a1edc",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ddc5b37a-60c4-4e92-810e-4cdad85a51f6",
+      "name": "First output valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{json:{classification:$json.classification}}];"
+      },
+      "id": "82950f06-2ac4-46ad-99f9-93f8784f778a",
+      "name": "Keep first result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({model: 'nvidia/nemotron-3.5-bolt-e4b', temperature: 0.1, max_tokens: 350, response_format: {type:'json_object'}, messages: [{role:'system',content:'The previous classification response was invalid. Correct it. Use 'client' for current or prospective customer questions, including questions about an offer, product, service, quote, or sales inquiry. Use 'facture' for billing and payment, 'rendez-vous' for scheduling, 'newsletter' for subscriptions, 'spam probable' for unsolicited spam, and 'autre' only when none of those fit. Return JSON only with category from client, facture, rendez-vous, newsletter, spam probable, autre; priority integer 1-3 (1 highest); summary one sentence; action expected.'},{role:'user',content:JSON.stringify($('Validate API request').first().json.email)}]}) }}",
+        "options": {
+          "timeout": 45000
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "id": "c4fd5bf7-1490-4fe3-8aa8-1c5e2024d791",
+      "name": "AI retry invalid output",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        420
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "function parseModel(value) {\n  if (value && typeof value === 'object') return value;\n  const text = String(value ?? '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').replace(/```(?:json)?/gi, '').trim();\n  try { return JSON.parse(text); } catch {}\n  const start = text.indexOf('{');\n  if (start < 0) return null;\n  let depth = 0, quoted = false, escaped = false;\n  for (let i = start; i < text.length; i++) {\n    const ch = text[i];\n    if (quoted) { if (escaped) escaped = false; else if (ch === '\\\\') escaped = true; else if (ch === '\"') quoted = false; continue; }\n    if (ch === '\"') quoted = true;\n    else if (ch === '{') depth++;\n    else if (ch === '}' && --depth === 0) { try { return JSON.parse(text.slice(start, i + 1)); } catch { return null; } }\n  }\n  return null;\n}\nfunction normalized(raw) {\n  const parsed = parseModel(raw);\n  const v = parsed?.classification ?? parsed?.result ?? parsed?.data ?? parsed;\n  if (!v || typeof v !== 'object') return null;\n  const names = {client:'client',customer:'client',facture:'facture',invoice:'facture',billing:'facture','rendez-vous':'rendez-vous',appointment:'rendez-vous',meeting:'rendez-vous',newsletter:'newsletter',spam:'spam probable',junk:'spam probable','spam probable':'spam probable',autre:'autre',other:'autre',unknown:'autre'};\n  const category = names[String(v.category ?? v.categorie ?? '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().trim()];\n  const priority = ({high:1,urgent:1,medium:2,normal:2,low:3}[String(v.priority ?? '').toLowerCase().trim()] ?? Number(v.priority));\n  const summary = String(v.summary ?? v.resume ?? v.synthese ?? '').trim();\n  const action = String(v.action ?? v.action_expected ?? v.expected_action ?? v.next_action ?? v.expectedAction ?? '').trim();\n  if (!category || ![1,2,3].includes(priority) || !summary || !action) return null;\n  return {category,priority,summary:summary.slice(0,500),action:action.slice(0,500)};\n}\nconst result = normalized($json.choices?.[0]?.message?.content ?? $json.output ?? $json.content ?? '');\nreturn [{json:{classification:result || {category:'autre',priority:2,summary:'Classification automatique à vérifier.',action:'À vérifier',needs_review:true}}}];"
+      },
+      "id": "b97233f9-e79f-4cc6-8245-98091387b045",
+      "name": "Validate retry or mark review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.classification }}",
+        "options": {}
+      },
+      "id": "cba8e873-e37d-4e0a-b15c-8d9d088eaa66",
+      "name": "Return classification to API",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1780,
+        300
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "API classification request": {
+      "main": [
+        [
+          {
+            "node": "Validate API request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate API request": {
+      "main": [
+        [
+          {
+            "node": "AI first attempt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI first attempt": {
+      "main": [
+        [
+          {
+            "node": "Validate first output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate first output": {
+      "main": [
+        [
+          {
+            "node": "First output valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "First output valid?": {
+      "main": [
+        [
+          {
+            "node": "Keep first result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI retry invalid output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep first result": {
+      "main": [
+        [
+          {
+            "node": "Return classification to API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI retry invalid output": {
+      "main": [
+        [
+          {
+            "node": "Validate retry or mark review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate retry or mark review": {
+      "main": [
+        [
+          {
+            "node": "Return classification to API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "d92e3fa9-cbb4-4601-8ad3-10101b5520c1",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

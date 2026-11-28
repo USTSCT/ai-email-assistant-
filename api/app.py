@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = os.environ.get("DATABASE_PATH", str(ROOT / "mail-assistant.sqlite3"))
 PASSWORD_ROUNDS = 310_000
 SESSION_HOURS = 8
+MAX_REQUEST_BYTES = 100_000
 
 def db():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +47,10 @@ def db():
       CREATE TABLE IF NOT EXISTS auth_sessions (
         token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_emails_received_at ON emails(received_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_emails_thread_id ON emails(thread_id, received_at);
+      CREATE INDEX IF NOT EXISTS idx_emails_status_priority ON emails(status, priority, received_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON auth_sessions(expires_at);
       CREATE TABLE IF NOT EXISTS sync_runs (
         id INTEGER PRIMARY KEY, status TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT,
         imported INTEGER NOT NULL DEFAULT 0, duplicates INTEGER NOT NULL DEFAULT 0,
@@ -116,7 +121,9 @@ def ai_json(prompt, system, max_tokens=350):
 
 def classify_email(email):
     prompt = json.dumps({"sender": email["sender"], "subject": email["subject"], "body": email["body"][:8000]}, ensure_ascii=False)
-    system = ("Classify this email. Return only JSON with category (one of: " + ", ".join(AI_CATEGORIES) +
+    system = ("Classify this email. Use 'client' for current or prospective customer questions, including questions about an offer, product, service, quote, or sales inquiry. "
+              "Use 'facture' for billing and payment, 'rendez-vous' for scheduling, 'newsletter' for subscriptions, 'spam probable' for unsolicited spam, and 'autre' only when none of those fit. "
+              "Return only JSON with category (one of: " + ", ".join(AI_CATEGORIES) +
               "), priority (integer 1-3 where 1 is highest), summary (one sentence), action (expected action).")
     last_error = None
     for attempt in range(2):
@@ -145,8 +152,8 @@ def ingest_batch(data):
     next_cursor = data.get("next_cursor")
     if not isinstance(messages, list) or len(messages) > 100:
         raise ValueError("messages must be a list of at most 100 items")
-    if not isinstance(next_cursor, (str, int)) or not str(next_cursor).strip():
-        raise ValueError("next_cursor is required")
+    if next_cursor is not None and (not isinstance(next_cursor, (str, int)) or not str(next_cursor).strip()):
+        raise ValueError("next_cursor must be a non-empty string or integer")
     required = ("gmail_message_id", "thread_id", "sender", "subject", "body", "received_at")
     normalized = []
     for index, message in enumerate(messages):
@@ -172,7 +179,7 @@ def ingest_batch(data):
     now = datetime.now(timezone.utc).isoformat()
     con = db()
     try:
-        cur = con.execute("INSERT INTO sync_runs(status,started_at,cursor) VALUES('running',?,?)", (now, str(next_cursor)))
+        cur = con.execute("INSERT INTO sync_runs(status,started_at,cursor) VALUES('running',?,?)", (now, str(next_cursor) if next_cursor is not None else None))
         run_id = cur.lastrowid
         imported = duplicates = 0
         for row in normalized:
@@ -181,10 +188,11 @@ def ingest_batch(data):
               VALUES(?,?,?,?,?,?,?,?,?,?)""", row)
             if cur.rowcount: imported += 1
             else: duplicates += 1
-        con.execute("INSERT INTO sync_state(id,cursor,updated_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at", (str(next_cursor), now))
+        if next_cursor is not None:
+            con.execute("INSERT INTO sync_state(id,cursor,updated_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at", (str(next_cursor), now))
         con.execute("UPDATE sync_runs SET status='succeeded',completed_at=?,imported=?,duplicates=? WHERE id=?", (datetime.now(timezone.utc).isoformat(), imported, duplicates, run_id))
         con.commit()
-        return {"run_id": run_id, "status": "succeeded", "imported": imported, "duplicates": duplicates, "cursor": str(next_cursor)}
+        return {"run_id": run_id, "status": "succeeded", "imported": imported, "duplicates": duplicates, "cursor_advanced": next_cursor is not None, "cursor": str(next_cursor) if next_cursor is not None else None}
     except Exception:
         con.rollback()
         raise
@@ -315,18 +323,23 @@ def reply_state(reply_id):
 def dispatch_reply(reply_id):
     """Send an approved outbox item to the n8n webhook exactly once per attempt."""
     con = db()
-    row = con.execute("""SELECT r.id,r.idempotency_key,r.email_id,r.body,e.gmail_message_id,e.thread_id,e.subject
+    con.execute("BEGIN IMMEDIATE")
+    row = con.execute("""SELECT r.id,r.idempotency_key,r.email_id,r.body,r.state,e.gmail_message_id,e.thread_id,e.subject
         FROM replies r JOIN emails e ON e.id=r.email_id WHERE r.id=?""", (reply_id,)).fetchone()
     if row is None:
-        con.close(); return False
+        con.rollback(); con.close(); return False
+    if row["state"] != "queued":
+        con.rollback(); con.close(); return False
     secret = os.environ.get("N8N_WEBHOOK_SECRET", "")
     endpoint = os.environ.get("N8N_SEND_WEBHOOK_URL", "http://n8n:5678/webhook/mail-assistant-send")
     if not secret:
-        con.execute("UPDATE replies SET state='failed' WHERE id=?", (reply_id,))
-        con.execute("UPDATE replies_outbox SET state='failed',last_error='Webhook secret is not configured',updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?", (row["idempotency_key"],))
+        con.execute("UPDATE replies SET state='failed' WHERE id=? AND state='queued'", (reply_id,))
+        con.execute("UPDATE replies_outbox SET state='failed',last_error='Webhook secret is not configured',updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND state='queued'", (row["idempotency_key"],))
         con.commit(); con.close(); return False
-    con.execute("UPDATE replies SET state='sending' WHERE id=?", (reply_id,))
-    con.execute("UPDATE replies_outbox SET state='sending',attempts=attempts+1,last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?", (row["idempotency_key"],))
+    outbox = con.execute("UPDATE replies_outbox SET state='sending',attempts=attempts+1,last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND state='queued'", (row["idempotency_key"],))
+    if outbox.rowcount != 1:
+        con.rollback(); con.close(); return False
+    con.execute("UPDATE replies SET state='sending' WHERE id=? AND state='queued'", (reply_id,))
     con.commit(); con.close()
     payload = {"reply_id": row["id"], "idempotency_key": row["idempotency_key"],
         "email_id": row["email_id"], "gmail_message_id": row["gmail_message_id"],
@@ -337,11 +350,13 @@ def dispatch_reply(reply_id):
         with urllib.request.urlopen(request, timeout=20) as response:
             return 200 <= response.status < 300
     except urllib.error.HTTPError as error:
-        # A definitive HTTP rejection means the workflow did not accept the request.
-        con = db()
-        con.execute("UPDATE replies SET state='failed' WHERE id=? AND state='sending'", (reply_id,))
-        con.execute("UPDATE replies_outbox SET state='failed',last_error=?,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND state='sending'", (f"n8n rejected the request (HTTP {error.code})", row["idempotency_key"]))
-        con.commit(); con.close()
+        # Only a definitive 4xx rejection can safely be retried; a 5xx may
+        # happen after n8n accepted the webhook, so keep it in the ambiguous state.
+        if 400 <= error.code < 500:
+            con = db()
+            con.execute("UPDATE replies SET state='failed' WHERE id=? AND state='sending'", (reply_id,))
+            con.execute("UPDATE replies_outbox SET state='failed',last_error=?,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND state='sending'", (f"n8n rejected the request (HTTP {error.code})", row["idempotency_key"]))
+            con.commit(); con.close()
         return False
     except (urllib.error.URLError, TimeoutError):
         # Keep 'sending': a timeout is ambiguous, and a blind retry could send twice.
@@ -355,12 +370,15 @@ def update_reply_delivery(data):
     error = str(data.get("error", ""))[:300]
     provider_id = str(data.get("provider_message_id", ""))[:200]
     con = db()
-    row = con.execute("SELECT email_id,idempotency_key FROM replies WHERE id=?", (reply_id,)).fetchone()
+    row = con.execute("SELECT email_id,idempotency_key,state FROM replies WHERE id=?", (reply_id,)).fetchone()
     if row is None:
         con.close(); raise ValueError("Reply not found")
-    con.execute("UPDATE replies SET state=? WHERE id=?", (status, reply_id))
+    # A delayed failure callback must never undo a confirmed delivery.
+    if row["state"] == "sent":
+        con.close(); return reply_state(reply_id)
+    con.execute("UPDATE replies SET state=? WHERE id=? AND state!='sent'", (status, reply_id))
     con.execute("""UPDATE replies_outbox SET state=?,last_error=?,provider_message_id=?,updated_at=CURRENT_TIMESTAMP
-        WHERE idempotency_key=?""", (status, error or None, provider_id or None, row["idempotency_key"]))
+        WHERE idempotency_key=? AND state!='sent'""", (status, error or None, provider_id or None, row["idempotency_key"]))
     if status == "sent":
         con.execute("UPDATE emails SET status='replied' WHERE id=?", (row["email_id"],))
         con.execute("DELETE FROM drafts WHERE email_id=?", (row["email_id"],))
@@ -368,7 +386,9 @@ def update_reply_delivery(data):
     return reply_state(reply_id)
 
 def classify_via_n8n(email):
-    secret = os.environ.get("N8N_WEBHOOK_SECRET", "")
+    # Use a dedicated secret when classification is hosted remotely. The
+    # existing secret remains the default for the local Compose workflow.
+    secret = os.environ.get("N8N_CLASSIFY_WEBHOOK_SECRET") or os.environ.get("N8N_WEBHOOK_SECRET", "")
     if not secret:
         raise RuntimeError("N8N_WEBHOOK_SECRET is not configured")
     endpoint = os.environ.get("N8N_CLASSIFY_WEBHOOK_URL", "http://n8n:5678/webhook/mail-assistant-classify")
@@ -385,8 +405,8 @@ def classify_via_n8n(email):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        # Avoid logging request bodies, email content, or credentials.
-        super().log_message(fmt, *args)
+        # Request paths can contain searches or sender addresses. Keep mail data out of logs.
+        return
 
     def send_json(self, code, obj):
         payload = json.dumps(obj, ensure_ascii=False).encode()
@@ -398,7 +418,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def body_json(self):
-        size = min(int(self.headers.get("Content-Length", "0")), 100_000)
+        size = int(self.headers.get("Content-Length", "0"))
+        if size < 0 or size > MAX_REQUEST_BYTES:
+            raise ValueError("Request body is too large")
         return json.loads(self.rfile.read(size) or b"{}")
 
     def current_user(self):

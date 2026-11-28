@@ -1,32 +1,32 @@
-# Project checkpoint — 25 November 2026
+# Mail Assistant checkpoint — 28 November 2026
 
-## Where to resume
+## Project location
 
-- Project folder: `C:\Users\Dell\Documents\Codex\2026-11-23\l\work\mail-assistant`
-- Mail Assistant: `http://localhost:8000`
-- Local n8n: `http://localhost:5678`
-- The browser was left on the Mail Assistant inbox with a saved **demo** draft open for the fictional message `camille@example.test`.
+`C:\Users\Dell\Documents\Codex\2026-11-23\l\work\mail-assistant`
 
-## Completed
+The source folder is separate from the clean GitHub checkout at `C:\Users\Dell\Documents\Codex\2026-11-23\l\work\mail-assistant-github-clone`.
 
-- Docker app and n8n are running locally.
-- Gmail OAuth credential is connected in local n8n.
-- n8n execution **#65** completed the full sync workflow successfully: **30 Gmail items in 29.032 seconds**. The workflow ran normalization, commit, and classification. The app still showed 55 messages afterward, so this does not establish 30 new imports.
-- The bounded Gmail preview also fetched 30 items in 1.956 seconds without committing them.
-- `Email Assistant - approved Gmail reply` is imported and published in local n8n with the Gmail credential selected.
-- `Email Assistant - workflow error reporting` is imported and published in local n8n.
-- A demo reply was generated and saved for fictional `camille@example.test`. It used a local template because `AI_API_KEY` is not configured.
-- No real email was sent.
+## Completed in the current repair
 
-## Next steps
+- Tightened API request size handling, stopped request URLs from logging search terms, and added SQLite indexes.
+- Made reply outbox dispatch claim each queued send atomically; stale callbacks cannot undo a confirmed sent state.
+- Improved AI classification prompt and n8n JSON parsing for customer offer questions and common provider response formats.
+- Changed Gmail sync batching to groups of at most 100. The cursor is carried only by the last batch, so a failed partial run can replay safely.
+- Added API reference and refreshed the exercise checklist, report, and README.
+- Python unit suite: 19 passed. n8n workflow JSON exports parse.
 
-1. Assign `Email Assistant - workflow error reporting` as the error handler in the relevant n8n workflow settings.
-2. Add an AI provider key to `.env` (do not paste it into chat), restart the app, then measure first-pass classification accuracy on the 30-message sample.
-3. If verifying live Gmail reply delivery, use a test message that explicitly needs a reply. Review the exact reply before approving any real send. The two synced exercise messages say “No reply needed.”
-4. Keep the project local; do not expose it to the internet.
+## Waiting on Docker Desktop
 
-## Notes
+Docker Engine previously could not be accessed by the repair session. The user later reported that Compose successfully rebuilt and started the app and local n8n containers. Hosted n8n also showed successful executions after its authorization fix. The latest local workflow exports still need importing and live verification. Check service status from PowerShell:
 
-- Detailed walkthrough: `WALKTHROUGH.md`
-- Measured results and limitations: `RAPPORT.md`
-- Current milestones: `README.md`
+```powershell
+cd "C:\Users\Dell\Documents\Codex\2026-11-23\l\work\mail-assistant"
+docker compose up -d --build --force-recreate app n8n
+docker compose ps
+```
+
+Then check the app at `http://localhost:8000` and local n8n at `http://localhost:5678`; import/review the updated JSON exports in `n8n/`. Do not send a real email during setup. No real email was sent in this work.
+
+## Still open for the exercise
+
+See [EXERCISE_CHECKLIST.md](EXERCISE_CHECKLIST.md). Main remaining checks are local n8n import/run, controlled 30-new-message sync, AI quota retry, Gmail callback/retry with an approved test message, and assignment/test of the Error Trigger. Invitations to `lilgar77` and `Holo795` have been sent and currently await acceptance.
