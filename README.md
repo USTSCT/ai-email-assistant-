@@ -1,6 +1,6 @@
 # Mail Assistant (demo-first)
 
-A local demo for the email assistant assignment. It supports protected inbox access, idempotent Gmail batch import, optional validated AI classification and draft generation, and an approval-gated reply outbox. The site talks only to the backend; a real Gmail reply requires a configured n8n send workflow and Gmail authorization.
+A local email assistant demo. It supports protected inbox access, idempotent Gmail batch import, optional validated AI classification and draft generation, and an approval-gated reply outbox. The site talks only to the backend; a real Gmail reply requires a configured n8n send workflow and Gmail authorization.
 
 ## Run locally
 
@@ -33,7 +33,6 @@ The standard-library checks cover password hashing, session protection, repeatab
 - `web/`: responsive inbox interface served by the API. Search plus category, priority, status, sender, and date-range filters; a date-selectable daily summary; thread view; editable demo draft; and explicit send action.
 - `scripts/seed.py`: inserts 30 fictional messages and is safe to run repeatedly.
 - `RAPPORT.md`: installation, architecture, data model, current measurements and remaining live integration steps.
-- `EXERCISE_CHECKLIST.md`: status of the original exercise requirements, verified results, and remaining work.
 - `n8n/demo-sync-batch.json`: a manual fictional batch test. `n8n/gmail-incremental-sync.json`: a 10-minute Gmail workflow that reads the saved time cursor, uses Gmail pagination, sends batches up to 100, and advances the cursor only on the final batch. `n8n/ai-classification.json` is the local classification workflow. `n8n/ai-classification-hosted.json` is an optional hosted variant. `n8n/gmail-send-reply.json` sends an API-approved reply to the original Gmail message and reports success/failure. `n8n/error-reporting.json` records sanitized workflow errors. No credentials are embedded in exports.
 - `docker-compose.yml`: local API and n8n services with separate persistent volumes; the API port is limited to localhost.
 
@@ -53,4 +52,4 @@ The browser never calls n8n. The compose ports are bound to localhost. `POST /ap
 
 ## Current verification and remaining work
 
-The latest recorded Python suite run passed 19 tests. A synthetic workflow check split 205 fake messages into batches of 100, 100, and 5, with the cursor only on the last batch. Historical n8n execution #65 handled 30 messages in 29.032 seconds, but the inbox count stayed at 55, so it did not establish that 30 new messages were imported. User-reported Compose output showed the app and local n8n containers running; the hosted n8n workflow also showed recent successful executions after its authorization fix. The latest local workflows still need to be imported and tested live. No real reply was sent. See [EXERCISE_CHECKLIST.md](EXERCISE_CHECKLIST.md) for remaining exercise items and [RAPPORT.md](RAPPORT.md) for measurement history.
+The latest recorded Python suite run passed 19 tests. A synthetic workflow check split 205 fake messages into batches of 100, 100, and 5, with the cursor only on the last batch. Historical n8n execution #65 handled 30 messages in 29.032 seconds, but the inbox count stayed at 55, so it did not establish that 30 new messages were imported. User-reported Compose output showed the app and local n8n containers running; the hosted n8n workflow also showed recent successful executions after its authorization fix. The latest local workflows still need to be imported and tested live. No real reply was sent. See [RAPPORT.md](RAPPORT.md) for measurements and setup details.

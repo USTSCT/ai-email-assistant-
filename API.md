@@ -1,6 +1,6 @@
 # Mail Assistant API
 
-Base URL for Compose: `http://localhost:8000`. Authenticated browser routes use the `mail_session` cookie set by login. Internal n8n routes require `X-Webhook-Secret` matching `N8N_WEBHOOK_SECRET`. Health is public. The application is a local exercise demo; do not expose it directly to the internet.
+Base URL for Compose: `http://localhost:8000`. Authenticated browser routes use the `mail_session` cookie set by login. Internal n8n routes require `X-Webhook-Secret` matching `N8N_WEBHOOK_SECRET`. Health is public. The application is a local demo; do not expose it directly to the internet.
 
 ## Authentication
 
